@@ -1,0 +1,101 @@
+import cvc5
+import Panther.Nct.Types
+
+open cvc5
+
+namespace Panther.Nct.Smt
+
+structure Session where
+  tm : TermManager
+  solver : Solver
+  sm : SymbolManager
+  symbols : Std.HashMap String Term
+
+/-- Options every sampling session needs. `seed` is cvc5 1.3.2's global RNG seed and
+`sat-random-seed` the seed of MiniSat, the default SAT backend; both are set so a run is
+reproducible from the seed alone. -/
+def defaultOptions (seed : Nat) : List (String × String) :=
+  [("incremental", "true"), ("produce-models", "true"),
+   ("produce-unsat-assumptions", "true"),
+   ("seed", toString seed), ("sat-random-seed", toString seed)]
+
+private def parseAll (parser : InputParser) (solver : Solver) (sm : SymbolManager) : Env Unit := do
+  -- `isDone` stays false until a null command has actually been read, so terminate on the null
+  -- command as `cvc5Test/Unit/ApiInputParser.lean` and lean-smt's `runQuery` both do.
+  repeat
+    match ← parser.nextCommand? with
+    | some cmd => let _ ← cmd.invoke solver sm
+    | none => break
+
+def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO Session :=
+  Env.runIO do
+    let solver ← Solver.new tm
+    for (k, v) in defaultOptions seed do
+      solver.setOption k v
+    let sm ← SymbolManager.new tm
+    let parser ← InputParser.new solver (some sm)
+    parser.setIncrementalStringInput (name := "panther-nct")
+    parser.appendIncrementalStringInput template
+    parseAll parser solver sm
+    let mut symbols : Std.HashMap String Term := {}
+    for t in (← sm.getDeclaredTerms) do
+      symbols := symbols.insert (toString t) t
+    return { tm, solver, sm, symbols }
+
+def Session.sym! (s : Session) (name : String) : IO Term :=
+  match s.symbols[name]? with
+  | some t => pure t
+  | none =>
+    throw <| IO.userError s!"unknown SMT symbol `{name}`; known: {s.symbols.toList.map (·.1)}"
+
+def Session.push (s : Session) : IO Unit := Env.runIO (s.solver.push 1)
+def Session.pop (s : Session) : IO Unit := Env.runIO (s.solver.pop 1)
+def Session.assert (s : Session) (t : Term) : IO Unit := Env.runIO (s.solver.assertFormula t)
+def Session.checkSatAssuming (s : Session) (as : Array Term) : IO Result :=
+  Env.runIO (s.solver.checkSatAssuming as)
+def Session.unsatAssumptions (s : Session) : IO (Array Term) :=
+  Env.runIO s.solver.getUnsatAssumptions
+def Session.mkEq (s : Session) (a b : Term) : IO Term := Env.runIO (a.eqTerm b)
+def Session.mkImp (s : Session) (a b : Term) : IO Term := Env.runIO (a.impTerm b)
+def Session.mkSelector (s : Session) (name : String) : IO Term := Env.runIO do
+  s.tm.mkConst (← s.tm.getBooleanSort) name
+
+def Session.mkValue (s : Session) : Value → IO Term
+  | .bv w n => Env.runIO (s.tm.mkBitVector w.toUInt32 n.toUInt64)
+  | .bool b => Env.runIO (s.tm.mkBoolean b)
+  | .enum i => Env.runIO (s.tm.mkIntegerOfString (toString i))
+
+/-- Parse cvc5's printed value: `#b0101`, `#x1f`, `true`/`false`, `(_ bv5 4)`. -/
+def decodePrinted (s : String) : Option Value :=
+  if s == "true" then some (.bool true)
+  else if s == "false" then some (.bool false)
+  else if s.startsWith "#b" then
+    let bits := (s.drop 2).copy
+    some (.bv bits.length (bits.foldl (fun acc c => acc * 2 + (if c == '1' then 1 else 0)) 0))
+  else if s.startsWith "#x" then
+    let hex := (s.drop 2).copy
+    some (.bv (hex.length * 4) (hex.foldl (fun acc c =>
+      acc * 16 + (c.toNat - (if c.isDigit then '0'.toNat else 'a'.toNat - 10))) 0))
+  else if s.startsWith "(_ bv" then
+    match (s.drop 5).copy.splitOn " " with
+    | [n, w] => (n.toNat?.bind fun n => (w.dropEnd 1).toNat?.map fun w => .bv w n)
+    | _ => none
+  else none
+
+def Session.value (s : Session) (t : Term) : IO Value := do
+  let v ← Env.runIO (s.solver.getValue t)
+  if v.isBitVectorValue then
+    match v.getBitVectorValue 2 with
+    | .ok bits =>
+      pure (.bv bits.length (bits.foldl (fun acc c => acc * 2 + (if c == '1' then 1 else 0)) 0))
+    | .error e => throw <| IO.userError s!"getBitVectorValue: {e}"
+  else if v.isBooleanValue then
+    match v.getBooleanValue with
+    | .ok b => pure (.bool b)
+    | .error e => throw <| IO.userError s!"getBooleanValue: {e}"
+  else
+    match decodePrinted (toString v) with
+    | some x => pure x
+    | none => throw <| IO.userError s!"cannot decode solver value {toString v}"
+
+end Panther.Nct.Smt

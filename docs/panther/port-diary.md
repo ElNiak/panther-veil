@@ -7,6 +7,7 @@ spike's conclusions stay traceable to the evidence that produced them.
 |---|---|---|---|
 | 0 | Action parameter of an unbounded numeric sort (`nat`) | **Not supported.** A `veil module` action parameter type must have `Veil.Enumeration` and `Veil.FinEncodableInjOnly` instances, because `#gen_spec` derives both for the module's generated `Label` inductive. `Nat` has neither, and cannot (both instances enumerate the type); convention: BitVec/Bool/enum parameters only (never `Nat`, `UInt8`, `Option`, or a structure). | `PantherTest/ProbeNatEnumeration.lean` module `ProbeNat`, outcome frozen with `#guard_msgs` |
 | 0b | Action parameter of a fixed-width numeric sort (`bv[64]`, e.g. `now_ms`) | **Supported inline as `BitVec 64`** since the fork's fix to `typeExprToSyntax` (decision R13 below); before it, every inline `BitVec k` was rejected for a syntactic reason, at any `k`. Requires `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — supplied by `Panther/Nct/Instances.lean`. Separately, and *independently of how the type is spelled*, `Label`'s cardinality is the product of its parameters' cardinalities: `2 ^ 64` for a single `BitVec 64` parameter. That bounds which **tools** apply, not which types are legal. | `PantherTest/ProbeNatEnumeration.lean` module `ProbeBv64` (`#gen_spec` bare, label card pinned by `#guard_msgs in #eval`); `Veil/Frontend/DSL/State/Types.lean` `typeExprToSyntax`; `Veil/Core/Tools/ModelChecker/Concrete/Core.lean:105`, `:118` |
+| 1 | Ivy's per-action generator loop, ported as an in-process cvc5 session (`Panther/Nct/Smt/Session.lean`) | **Supported**, but the `InputParser` incremental idiom does not terminate on `InputParser.isDone`, and three lean-cvc5 signatures differ from what the task brief assumed. Bit-vector values decode through `Term.getBitVectorValue` base 2; the printed-term fallback is dead weight for bitvectors. Full detail below. | `PantherTest/Session.lean` (`#guard_msgs in #eval`, pinned to `sat 5`); `.lake/packages/cvc5/cvc5.lean:579`, `:2191`, `:2602`, `:2620`, `:1652`, `:1660`, `:2644`; `.lake/packages/cvc5/cvc5Test/Unit/ApiInputParser.lean:56-62`, `:87-107`; `.lake/packages/smt/Smt/Reconstruct.lean:271-278` |
 
 ## Two independent constraints
 
@@ -115,3 +116,73 @@ enums; what changes is which tool you point at a module that uses a wide one.
 > the concrete-representation registry (`ConcreteRegistry.lean:99`); the defaults are `ExtTreeSet`
 > for relations and `ExtTreeMap` for functions, so nothing selects it implicitly. Do not request the
 > `BitVecAsFinset` representation for a field indexed by a wide bitvector.
+
+## Entry #1 — cvc5 session API facts
+
+What `Panther/Nct/Smt/Session.lean` (T1.2) had to know about lean-cvc5 at the pin (`ef0efbf`,
+cvc5 1.3.2) that was not obvious from the outside. All line numbers are in
+`.lake/packages/cvc5/cvc5.lean` unless stated otherwise. Every fact below is either quoted from a
+signature or was established by executing the session — nothing here is inferred.
+
+### `InputParser.isDone` is the wrong loop condition
+
+The natural incremental parse loop, `while !(← parser.isDone) do cmd ← nextCommand; cmd.invoke …`,
+is **wrong**: with `setIncrementalStringInput`, `isDone` stays `false` after the last appended
+command has been consumed, and only flips to `true` once `nextCommand` has actually returned a
+*null* command. `cvc5Test/Unit/ApiInputParser.lean:87-107`
+(`setAndAppendIncrementalStringInputInterleave`) pins exactly this: after invoking all three
+appended commands it asserts `assertFalse (← parser.isDone)`, then reads one more command,
+`assertTrue cmd.isNull`, and only then `assertTrue (← parser.isDone)`. An `isDone`-driven loop
+therefore runs one extra iteration and invokes a null `Command`.
+
+Both canonical loops in the tree instead terminate on the null command:
+
+- `ApiInputParser.lean:56-62` uses the `nextCommand?` helper (`cvc5.lean:2620`, returns `none` when
+  `cmd.isNull`) and stops on `none`;
+- lean-smt's `runQuery` (`.lake/packages/smt/Smt/Reconstruct.lean:271-278`) uses
+  `while true do let cmd ← parser.nextCommand; if cmd.isNull then break; _ ← cmd.invoke solver sm`.
+
+`parseAll` follows the first form. It needs no `partial`: `repeat … | none => break` suffices.
+
+### Signatures that forced an adaptation
+
+| Symbol | Signature at the pin | Consequence |
+|---|---|---|
+| `InputParser.new` (`:579`) | `(solver : Solver) → (sm : Option SymbolManager := none) → Env InputParser` | the symbol manager must be wrapped: `InputParser.new solver (some sm)` |
+| `InputParser.setIncrementalStringInput` (`:2602`) | `InputParser → (lang : InputLanguage := .SMT_LIB_2_6) → (name : String := "lean-cvc5") → Env Unit` | both trailing arguments are defaulted; passed `(name := "panther-nct")` so parse errors name the source, mirroring the cvc5 unit tests' `(name := "input_parser_black")` |
+| `TermManager.mkBitVector` (`:2191`) | `TermManager → (size : UInt32) → (val : UInt64 := 0) → Env Term` | **no adaptation needed** — `mkBitVector w.toUInt32 n.toUInt64` already matches; the only defaulted argument *is* `val` |
+| `Command.invoke` (`:2540`) | `Command → Solver → SymbolManager → Env String` | returns the command's output string, so the result is discarded with `let _ ←` |
+| `Env.runIO` (`:2476`) | `Env α → IO α` | the whole `IO`-facing surface of `Session` is `Env.runIO` over an `Env` action |
+
+### Accepted option names
+
+All five names the session sets are accepted by `Solver.setOption` (`:2644`) on cvc5 1.3.2 — no
+error is raised while building the session, which the passing `#guard_msgs` transitively proves
+(`setOption` errors surface as `IO` errors out of `Session.create`):
+
+`incremental`, `produce-models`, `produce-unsat-assumptions`, `seed`, `sat-random-seed`.
+
+`seed` is cvc5's global RNG seed and `sat-random-seed` the seed of the SAT backend; both are set
+from the one `seed : Nat` argument so a sampling run is reproducible from that number alone.
+`Solver.getOptionNames` (`:2850`) was therefore never needed.
+
+### The value-decoding path that works
+
+For bit-vector values the path is entirely structured; the printed-term fallback is never reached:
+
+1. `Solver.getValue` (`:2981`, `Env Term`) after a `sat` `checkSatAssuming`;
+2. `Term.isBitVectorValue` (`:1652`) — a **pure** `Bool`, not an `Env` action;
+3. `Term.getBitVectorValue : Term → UInt32 → Except Error String` (`:1660`) — also pure, in
+   `Except`, not `Env`. Called with base `2`, it returns the bits **without** a `#b` prefix, so the
+   string's length is exactly the declared width: `x : (_ BitVec 4)` with `x = 5` yields `"0101"`,
+   decoding to `Value.bv 4 5`. Booleans go through `Term.getBooleanValue` (`:1649`), same shape.
+
+`decodePrinted` (`#b…`/`#x…`/`true`/`false`/`(_ bvN W)`) is retained only as the fallback for terms
+that are neither bit-vector nor boolean values.
+
+### Lean v4.28 string API, not a cvc5 fact but adjacent
+
+`decodePrinted` had to be adjusted for the toolchain, not for cvc5: `String.drop` now returns a
+`String.Slice`, which has no `splitOn` and whose `length` is deprecated. Convert with
+`String.Slice.copy` (`Init/Data/String/Basic.lean:816`). `String.dropRight` is deprecated in favour
+of `String.dropEnd`, which returns a `String.Slice` carrying `toNat?`.
