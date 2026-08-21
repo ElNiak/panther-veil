@@ -9,7 +9,8 @@ spike's conclusions stay traceable to the evidence that produced them.
 | 0b | Action parameter of a fixed-width numeric sort (`bv[64]`, e.g. `now_ms`) | **Supported inline as `BitVec 64`** since the fork's fix to `typeExprToSyntax` (decision R13 below); before it, every inline `BitVec k` was rejected for a syntactic reason, at any `k`. Requires `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — supplied by `Panther/Nct/Instances.lean`. Separately, and *independently of how the type is spelled*, `Label`'s cardinality is the product of its parameters' cardinalities: `2 ^ 64` for a single `BitVec 64` parameter. That bounds which **tools** apply, not which types are legal. **Scope corrected by #0c: as first measured here, "supported inline as `BitVec 64`" held only while the action's `Label` constructor had a single field and the `Label` a single constructor — true of this row's probes and of no action written to the D17 convention. Ruling R20 extended the handler fix to cover every arity, so the inline spelling now holds unconditionally; see #0c.** | `PantherTest/ProbeNatEnumeration.lean` module `ProbeBv64` (`#gen_spec` bare, label card pinned by `#guard_msgs in #eval`); `Veil/Frontend/DSL/State/Types.lean` `typeExprToSyntax`; `Veil/Core/Tools/ModelChecker/Concrete/Core.lean:105`, `:118` |
 | 0c | Two or more action parameters where at least one has a fixed-width numeric sort — i.e. **every** action written to the D17 convention, since `(generating : Bool) (now_ms : bv[64])` already makes two | **Supported inline as a plain `BitVec k`** since ruling R20 completed the `typeExprToSyntax` fix. Before it, a plain `BitVec 64` elaborated its width to `@OfNat.ofNat ℕ 64 (instOfNatNat 64)`, which the handler re-rendered *without* `@`, landing `ℕ` in the explicit raw-literal slot; T0.3 had covered raw literals only. The rendered field-type syntax is computed-but-discarded when a constructor has one field and the `Label` one constructor, which is why entry #0b's single-parameter probes did not expose it. **Convention: plain inline `BitVec k`.** The interim `BitVec (nat_lit k)` spelling is withdrawn. Corrects #0b's scope; #0b's measurements stand as written. | `PantherTest/ProbeNatEnumeration.lean` module `ProbeBvArity` (two actions, one with three fields, `#gen_spec` bare); `PantherTest/Toy.lean` (`step`/`noop`); `Veil/Frontend/DSL/State/Types.lean:768` `typeExprToSyntax`, `:804` `mkLocalEncodeSyntax`, `:792` `mkCtorCardSyntax` |
 | 1 | Ivy's per-action generator loop, ported as an in-process cvc5 session (`Panther/Nct/Smt/Session.lean`) | **Supported**, but the `InputParser` incremental idiom does not terminate on `InputParser.isDone`, and three lean-cvc5 signatures differ from what the task brief assumed. Bit-vector values decode through `Term.getBitVectorValue` base 2; the printed-term fallback is dead weight for bitvectors. Full detail below. | `PantherTest/Session.lean` (`#guard_msgs in #eval`, pinned to `sat 5`); `.lake/packages/cvc5/cvc5.lean:579`, `:2191`, `:2602`, `:2620`, `:1652`, `:1660`, `:2644`; `.lake/packages/cvc5/cvc5Test/Unit/ApiInputParser.lean:56-62`, `:87-107`; `.lake/packages/smt/Smt/Reconstruct.lean:271-278` |
-| 2 | toy sampler latency | **0.064 ms/sample** — 64 ms for 1000 `Sampler.sample` calls against `PantherTest.Toy.stepTemplate`, one parameter (`step_v : BitVec 4`), one long-lived session, seed 42, on arm64 (Apple Silicon, Darwin 25.6.0). 302 of the 1000 draws needed one unsat-core relaxation, against a theoretical 5/16 = 31.25% of proposals landing outside the `require`. | `PantherTest/Sampler.lean` final `#eval` (unguarded); build log line `PantherTest/Sampler.lean:47:0` |
+| 2 | toy sampler latency | **0.064 ms/sample** — 64 ms for 1000 `Sampler.sample` calls against `PantherTest.Toy.stepTemplate`, one parameter (`step_v : BitVec 4`), one long-lived session, seed 42, on arm64 (Apple Silicon, Darwin 25.6.0). 302 of the 1000 draws needed one unsat-core relaxation, against a theoretical 5/16 = 31.25% of proposals landing outside the `require`. | `PantherTest/Sampler.lean` final `#eval` (unguarded); the `latency …` line the build log prints for it |
+| 5 | Ivy's generator has no per-query accounting, and `gen::solve` folds `unknown` into success (`if (res != z3::unsat) break;`) | **Session-level `SessionStats`** (ruling R21). Every `Session.checkSatAssuming` is timed with `IO.monoMsNow` and tallied into `queries`/`sat`/`unsat`/`unknown`/`totalQueryMs`/`maxQueryMs`, read back with `Session.getStats`. `Sampler.sample` keeps returning `none` on `unknown` (plan §4.3) — the counter is what makes "the solver gave up" distinguishable from "the action is disabled", and `unknown` is *counted*, never silently retried. `Session.create` takes an optional trailing `queryTimeoutMs`, which sets cvc5's `tlimit-per` (milliseconds) when non-zero. | `Panther/Nct/Smt/Session.lean` (`SessionStats`, `Session.checkSatAssuming`, `Session.getStats`, `Session.create`); `PantherTest/Sampler.lean` `runWithStats` + its `#guard_msgs`; prose below |
 
 ## Two independent constraints
 
@@ -318,3 +319,40 @@ Caveat on what this number does and does not cover: a single unconstrained 4-bit
 5-line template is the cheapest possible query. It bounds the per-call overhead of the Lean/cvc5
 boundary (term construction, `checkSatAssuming`, `getValue`, `push`/`pop`), not the solve time of a
 real protocol template.
+
+## Entry #5 — per-session query statistics and an optional per-query time limit (R21)
+
+Ivy's `gen::solve` keeps no accounting at all, and its loop condition is `if (res != z3::unsat)
+break;` — so an `unknown` answer falls through to `get_model()` and counts as a *successful* sample.
+This port deliberately diverges (plan §4.3): `Sampler.sample` returns `none` on `unknown`. That
+makes a solver which gave up indistinguishable, at the call site, from an action that is genuinely
+disabled. R21 closes the observability half of that divergence without changing the behaviour.
+
+`Session` now carries an `IO.Ref SessionStats`. `Session.checkSatAssuming` brackets the call with
+`IO.monoMsNow` and tallies `queries`, `sat`, `unsat`, `unknown`, `totalQueryMs` and `maxQueryMs`;
+`Session.getStats` reads them back. The rule the counters encode: **`unknown` is counted, never
+silently retried** — nothing in the sampler re-asks a query the solver could not answer, so a
+non-zero `unknown` is always visible in the statistics rather than buried in a retry loop.
+
+The guard in `PantherTest/Sampler.lean` asserts *relations*, not counts, so it is stable across
+seeds: `queries == sat + unsat + unknown` (nothing is dropped from the tally), `unknown == 0` (the
+toy template never defeats the solver), and `unsat` equal to the relaxations the samples reported
+(every unsat answer costs exactly one unsat-core retraction).
+
+### Option name for the per-query limit
+
+`Session.create` takes a trailing `queryTimeoutMs : Nat := 0`; when non-zero it sets **`tlimit-per`**
+— cvc5 1.3.2's per-query limit, in milliseconds. Probed directly on 1.3.2 through
+`Solver.setOption`:
+
+| option | result |
+|---|---|
+| `panther-not-an-option` | rejected — `cvc5.Error.error "unrecognized option: panther-not-an-option."` |
+| `tlimit-per` | accepted |
+| `tlimit` | accepted, but it is the whole-run limit, not the per-query one |
+
+The rejected name is the control: `setOption` really does refuse names it does not know, and the
+refusal is a catchable error out of `Env.runIO`, so "accepted" is evidence rather than silence. That
+control retroactively also backs entry #1's claim about the five default option names.
+`Session.create tm template 42 250` was then exercised end to end: the session builds, a sample
+succeeds, and `getStats` reports `queries 1; unknown 0; maxMs 1`.

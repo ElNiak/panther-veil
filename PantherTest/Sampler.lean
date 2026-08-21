@@ -66,6 +66,29 @@ def distinctSorted (xs : List Nat) : List Nat :=
     catch _ => pure true
   IO.println s!"recovered {recovered}; legal {legal}; balanced {balanced}"
 
+/-- Draw `count` samples from one session, returning that session's query statistics alongside
+the total number of unsat-core relaxations the sampler reported. -/
+def runWithStats (seed count : Nat) : IO (SessionStats × Nat) := do
+  let tm ← cvc5.Env.runIO cvc5.TermManager.new
+  let s ← Session.create tm PantherTest.Toy.stepTemplate seed
+  let mut gen := mkStdGen seed
+  let mut relax := 0
+  for _ in [0:count] do
+    let (r, g) ← Sampler.sample s #[{ name := "step_v", sort := .bv 4 }] gen
+    gen := g
+    match r with
+    | some res => relax := relax + res.relaxations
+    | none => throw <| IO.userError "expected a sample"
+  return (← s.getStats, relax)
+
+-- Booleans, not counts: the counts move with the seed, the relations do not.
+/-- info: accounted true; no-unknown true; unsat-is-relaxations true -/
+#guard_msgs in
+#eval show IO Unit from do
+  let (st, relax) ← runWithStats 42 200
+  IO.println <| s!"accounted {st.queries == st.sat + st.unsat + st.unknown}; " ++
+    s!"no-unknown {st.unknown == 0}; unsat-is-relaxations {st.unsat == relax}"
+
 -- Unguarded on purpose: the wall-clock number varies per machine, and the build log is where the
 -- port diary's latency entry is read from.
 #eval show IO Unit from do

@@ -5,6 +5,24 @@ open cvc5
 
 namespace Panther.Nct.Smt
 
+/-- Cumulative solver-query accounting for one `Session`. -/
+structure SessionStats where
+  /-- `checkSatAssuming` calls made. -/
+  queries : Nat := 0
+  /-- Calls that answered `sat`. -/
+  sat : Nat := 0
+  /-- Calls that answered `unsat`. -/
+  unsat : Nat := 0
+  /-- Calls that answered neither, i.e. a timeout or a resource-out. A non-zero count is the
+  only way to tell a solver that gave up apart from a genuinely disabled action, since
+  `Sampler.sample` returns `none` for both. -/
+  unknown : Nat := 0
+  /-- Wall-clock milliseconds summed over every call. -/
+  totalQueryMs : Nat := 0
+  /-- Wall-clock milliseconds of the slowest single call. -/
+  maxQueryMs : Nat := 0
+deriving Repr, Inhabited
+
 /-- An open cvc5 solver session over a parsed SMT-LIB template, ready for incremental
 assumption-driven sampling. -/
 structure Session where
@@ -12,6 +30,8 @@ structure Session where
   solver : Solver
   sm : SymbolManager
   symbols : Std.HashMap String Term
+  /-- Query accounting, updated by every `Session.checkSatAssuming`. -/
+  stats : IO.Ref SessionStats
 
 /-- Options every sampling session needs. `seed` is cvc5 1.3.2's global RNG seed and
 `sat-random-seed` the seed of MiniSat, the default SAT backend; both are set so a run is
@@ -38,12 +58,17 @@ private def parseAll
     | none => break
 
 /-- Parses `template` into a fresh cvc5 solver session with reproducible-by-`seed` sampling
-options, throwing if any template command fails to elaborate. -/
-def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO Session := do
+options, throwing if any template command fails to elaborate. A non-zero `queryTimeoutMs` caps
+each individual `checkSatAssuming` via cvc5's `tlimit-per`; a query that hits the cap answers
+`unknown`, which `SessionStats.unknown` counts. -/
+def Session.create (tm : TermManager) (template : String) (seed : Nat := 0)
+    (queryTimeoutMs : Nat := 0) : IO Session := do
   let (solver, sm, parser) ← Env.runIO do
     let solver ← Solver.new tm
     for (k, v) in defaultOptions seed do
       solver.setOption k v
+    if queryTimeoutMs > 0 then
+      solver.setOption "tlimit-per" (toString queryTimeoutMs)
     let sm ← SymbolManager.new tm
     let parser ← InputParser.new solver (some sm)
     parser.setIncrementalStringInput (name := "panther-nct")
@@ -55,7 +80,8 @@ def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO
     for t in (← sm.getDeclaredTerms) do
       symbols := symbols.insert (toString t) t
     pure symbols
-  return { tm, solver, sm, symbols }
+  let stats ← IO.mkRef {}
+  return { tm, solver, sm, symbols, stats }
 
 /-- Looks up a symbol the template declared, by its printed name. -/
 def Session.sym! (s : Session) (name : String) : IO Term :=
@@ -71,9 +97,22 @@ def Session.pop (s : Session) : IO Unit := Env.runIO (s.solver.pop 1)
 /-- Asserts a formula unconditionally into the current scope. -/
 def Session.assert (s : Session) (t : Term) : IO Unit := Env.runIO (s.solver.assertFormula t)
 /-- Checks satisfiability of the current assertions together with the given assumption
-literals. -/
-def Session.checkSatAssuming (s : Session) (as : Array Term) : IO Result :=
-  Env.runIO (s.solver.checkSatAssuming as)
+literals, timing the call and recording it in the session's `SessionStats`. -/
+def Session.checkSatAssuming (s : Session) (as : Array Term) : IO Result := do
+  let t0 ← IO.monoMsNow
+  let r ← Env.runIO (s.solver.checkSatAssuming as)
+  let ms := (← IO.monoMsNow) - t0
+  s.stats.modify fun st =>
+    { queries := st.queries + 1
+      sat := st.sat + (if r.isSat then 1 else 0)
+      unsat := st.unsat + (if r.isUnsat then 1 else 0)
+      unknown := st.unknown + (if r.isSat || r.isUnsat then 0 else 1)
+      totalQueryMs := st.totalQueryMs + ms
+      maxQueryMs := max st.maxQueryMs ms }
+  return r
+
+/-- Reads the session's cumulative query accounting. -/
+def Session.getStats (s : Session) : IO SessionStats := s.stats.get
 /-- Returns the subset of the last `checkSatAssuming` call's assumptions that make up the
 unsat core. -/
 def Session.unsatAssumptions (s : Session) : IO (Array Term) :=
