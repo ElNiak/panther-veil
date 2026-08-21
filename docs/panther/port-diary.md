@@ -13,6 +13,7 @@ spike's conclusions stay traceable to the evidence that produced them.
 | 3 | An Ivy action with an empty body, `action noop {}` | **Must be written `{ pure () }`.** Veil's `procedureDefinition` is `procedureKind ident (explicitBinders)? "{" doSeq "}"`, and a `doSeq` cannot be empty, so a literal `{ }` does not parse: `unexpected token '}'; expected '{' or spec`. `{ pure () }` is the in-tree idiom for a no-op procedure. | `PantherTest/Toy.lean` action `noop`; `Veil/Frontend/DSL/Module/Syntax.lean:252`; `VeilTest/Regression/FalseInvariant.lean:23-25` |
 | 4 | D17's leading `(generating : Bool) (now_ms : bv[64])` on an action whose body reads neither | **Legal, but structurally unused-variable-warning bait** — two warnings per action, since those parameters are consumed by the tester runtime and not by the body. Convention: suppress the linter rather than invent a use. `set_option linter.unusedVariables false in` immediately before the action is the tight form and is verified to elaborate ahead of a `veil module` action; a single file-wide `set_option linter.unusedVariables false` is acceptable in test modules. Rejected alternative: making the parameters used (e.g. `require generating → …`), which desyncs the module's precondition from the emitted template, whose assertion is unconditional. | `PantherTest/Toy.lean` (file-wide form); measured both ways — without either form, `#gen_spec` on a two-action module reports `unused variable generating` and `unused variable now_ms`; with the scoped form, no diagnostic at all |
 | 5 | Ivy's generator has no per-query accounting, and `gen::solve` folds `unknown` into success (`if (res != z3::unsat) break;`) | **Session-level `SessionStats`** (ruling R21). Every `Session.checkSatAssuming` is timed with `IO.monoMsNow` and tallied into `queries`/`sat`/`unsat`/`unknown`/`totalQueryMs`/`maxQueryMs`, read back with `Session.getStats`. `Sampler.sample` keeps returning `none` on `unknown` (plan §4.3) — the counter is what makes "the solver gave up" distinguishable from "the action is disabled", and `unknown` is *counted*, never silently retried. `Session.create` takes an optional trailing `queryTimeoutMs`, which sets cvc5's `tlimit-per` (milliseconds) when non-zero. | `Panther/Nct/Smt/Session.lean` (`SessionStats`, `Session.checkSatAssuming`, `Session.getStats`, `Session.create`); `PantherTest/Sampler.lean` `runWithStats` + its `#guard_msgs`; prose below |
+| 6 | Ivy's per-action generator template — the enabledness formula `gen::solve` asserts once and then samples against | **`#gen_tester` emits it through Veil's own discharge pipeline** (M2 template route, plan D16): the `veil_bmc` tactic prefix on `∀ th st params, ¬ (¬ act.ext.wp ⊤ ⊥ th st)` — `sat trace`'s polarity, so lean-smt's query asserts the enabledness — then lean-smt's `Preprocess.applySteps` with the context's propositions as hints (what `veil_smt` does) and `Query.generateQuery`, printed with `Command.cmdsAsQuery`. Three measured departures from a verbatim `elabVeilBmc`: the action's `ext.wp` joins the first simp set; the private nonempty-inference step is dropped; `veil_destruct only [Theory, State]`. lean-smt declares only what the formula mentions, so unmentioned state fields / `generating` / `now_ms` / parameters get explicit `declare-const`s; its normaliser re-binds mentioned `Bool` locals as `Prop`s under fresh names, undone through `Result.map`. Symbol names: state field `f` ↦ `st.f`, parameters ↦ their own names. Must run inside the module block, after `#gen_spec`. Full detail below. | `Panther/Nct/Elab/GenTester.lean`; `Veil/Frontend/DSL/Tactic.lean:1328` (`elabVeilBmc`), `:872-882` (`mkVeilSmtTactic`: hints = `getPropsInContext`, `embedBool := !trust`), `:140`/`:458` (`veil_destruct only`), `:1157` (`elabVeilIntros`); `Veil/Frontend/DSL/Action/Extract.lean:299` (`runGenExtractCommand`), `:398` (`extractAllOutcomes`); `Veil/Frontend/DSL/Infra/EnvExtensions.lean:70`; `.lake/packages/smt/Smt/Tactic/Smt.lean:146-200`; `Smt/Preprocess/Basic.lean:15-40`; `Smt/Preprocess/Normalize.lean:16`; `Smt/Translate/Query.lean:135-146`, `:250`; `Smt/Translate/Commands.lean:17`, `:76` |
 
 ## Two independent constraints
 
@@ -358,3 +359,177 @@ refusal is a catchable error out of `Env.runIO`, so "accepted" is evidence rathe
 control retroactively also backs entry #1's claim about the five default option names.
 `Session.create tm template 42 250` was then exercised end to end: the session builds, a sample
 succeeds, and `getStats` reports `queries 1; unknown 0; maxMs 1`.
+
+## Entry #6 — `#gen_tester`: the M2 template route
+
+`#gen_tester [act₁, …]` defines `M.<act>.template : Panther.Nct.ActionTemplate` per listed action
+and `M.nctModule : Panther.Nct.NctModule M.Theory (M.State M.FieldConcreteType) M.Label`. Every
+template is produced by Veil's own SMT discharge pipeline stopped just before the solver call; no
+term translator of our own exists. All line numbers are at the upstream pin.
+
+### Internals used
+
+- `Veil.getCurrentModule` (`Veil/Frontend/DSL/Infra/EnvExtensions.lean:70`) — throws after
+  `end M`, and nothing writes `GlobalEnvironment.modules`, so `#gen_tester` **must sit inside the
+  module block, after `#gen_spec`**. `#extract!` (`Extract.lean:278`) needs the open module too.
+- `Module.throwIfSpecNotFinalized` / `uninterpretedParamIdents` / `actions` / `theoryStx`
+  (`Veil/Frontend/DSL/Module/Util/Basic.lean:171`, `:271`, `:401`, `:501`);
+  `ProcedureSpecification.params` (`Module/Representation.lean:278`) — exactly the action's own
+  binders, `generating`, `now_ms`, … in order; `Module.signature` for the state fields.
+- `toExtName` / `toWpName` / `toExtractedName` (`Veil/Frontend/DSL/Util.lean:23`, `:28`, `:24`);
+  `stateIdent`, `theoryIdent`, `labelTypeName`, `fieldAbstractDispatcher`,
+  `fieldConcreteDispatcher`, `fieldLabelToDomain`/`ToCodomain`, `assembledNextActName`
+  (`Veil/Frontend/DSL/Module/Names.lean`).
+- `elabVeilBmc` (`Veil/Frontend/DSL/Tactic.lean:1328`) — the mirrored sequence; `veil_destruct`
+  syntax `:140` and `elabVeilDestructAllHyps` `:458` — the `only [...]` idents are compared raw
+  against the hypothesis type's head constant, hence `resolveGlobalConstNoOverload` on `State` and
+  `Theory` first; `elabVeilIntros` `:1157` is `unhygienic intros`, which is why binder names survive;
+  `mkVeilSmtTactic` `:872-882` — hints are `getPropsInContext` (`:333`), and `embedBool := !trust`.
+- `Veil.Extract.runGenExtractCommand` (`Veil/Frontend/DSL/Action/Extract.lean:299`) when
+  `M.NextAct.extracted` is absent; it yields `NextAct.extracted : (ρ σ : Type) →
+  [IsSubStateOf (State FieldConcreteType) σ] → [IsSubReaderOf Theory ρ] → Label →
+  VeilMultiExecM Std.Format ℤ ρ σ Unit` plus `Inhabited (State FieldConcreteType)` (module-local);
+  `Veil.Extract.extractAllOutcomes` (`:398`) is `exec`.
+- `Veil.extractAssertionSources` (`Veil/Frontend/DSL/Module/AssertionInfo.lean:20`) with
+  `(← getFileMap)`, as `Module/Elaborators.lean:921` calls it; `AssertionId = ℤ`.
+- lean-smt, fork `v4.28.0-for-veil-experimental`: the model is `Smt.smt`
+  (`Smt/Tactic/Smt.lean:165-200`); `genUniqueFVarNames` `:146`; `prepareSmtQuery` `:155`;
+  `Smt.Preprocess.{Result, getPropHyps, applySteps}` (`Smt/Preprocess/Basic.lean:15`, `:21`, `:40`);
+  the steps `pushHintsToCtx`, `intros`, `negateGoal`, `normalize`, `embeddingWithConfig`
+  (`PushHintsToCtx.lean:15`, `Intros.lean:29`, `NegateGoal.lean:16`, `Normalize.lean:16`,
+  `Embedding.lean:44`); `Query.generateQuery` (`Smt/Translate/Query.lean:250`; `addCommandFor`
+  `:146`, `addDeclareCommandFor` `:135` — the `declare-sort` fallback); `Command` and
+  `cmdsAsQuery` (`Smt/Translate/Commands.lean:17`, `:76`); sort spellings copied from
+  `Smt/Translate/BitVec.lean:38` (`(_ BitVec k)`) and `Smt/Translate/Bool.lean:18` (`Bool`).
+
+### The goal and the exact tactic sequence
+
+Per action, with relative identifiers (the command runs in the module's namespace):
+
+```
+∀ (th : @Theory) (st : State FieldAbstractType)
+  (generating : Bool) (now_ms : BitVec 64) (v : BitVec 4),
+  ¬ ¬ step.ext.wp @Theory (State FieldAbstractType) FieldAbstractType generating now_ms v
+        (fun _ => True) (fun _ _ _ => False) th st
+```
+
+`step.ext.wp : (ρ σ : Type) → (χ : State.Label → Type) → [χ_rep] → [χ_rep_lawful] →
+[IsSubStateOf (State χ) σ] → [IsSubReaderOf Theory ρ] → Bool → BitVec 64 → BitVec 4 →
+(ℤ → Prop) → (Unit → ρ → σ → Prop) → ρ → σ → Prop`, with body
+`v > 3 → ¬v = 7 → post () r (setIn …)`: an external `require` is an assumption on the caller, so
+`wp ⊤ ⊥` is "disabled" and `¬ wp ⊤ ⊥` the enabledness. The outer `¬` is `sat trace`'s (see
+Polarity). The goal ranges over `FieldAbstractType` like every Veil SMT goal; `exec` uses
+`FieldConcreteType`.
+
+```
+veil_simp only [nextSimp, step.ext.wp];
+veil_simp only [↓ Veil.existsQuantifierSimpGuarded];
+veil_intros;
+veil_destruct only [Toy.Theory, Toy.State];
+try dsimp [Inhabited.default, FieldAbstractType, State.Label.toDomain, State.Label.toCodomain];
+veil_simp only [smtSimp];
+try dsimp [Inhabited.default, FieldAbstractType, State.Label.toDomain, State.Label.toCodomain]
+```
+
+Goal after the prefix — `step`:
+`generating : Bool, now_ms : BitVec 64, v : BitVec 4, st.x : Bool ⊢ ¬(v > 3#4 ∧ ¬v = 7#4 ∧ ¬False)`;
+`noop`: the same context, `⊢ False`; a probe action `guard` with `require generating ∧ x ∧ k ≠ 0`
+(`k : BitVec 8`): `⊢ ¬(generating = true ∧ st.x = true ∧ ¬k = 0#8 ∧ ¬False)`.
+
+Then, as `veil_smt` would: `applySteps g (getPropHyps) #[pushHintsToCtx, intros, negateGoal,
+normalize, embeddingWithConfig { embedBool := false }]`, `genUniqueFVarNames`,
+`prepareSmtQuery`; `setLogic "ALL" :: ⟨declarations lean-smt left out⟩ ++ cmds`; `cmdsAsQuery`.
+
+### Three measured departures from a verbatim `elabVeilBmc`
+
+1. **`veil_destruct only [Theory, State]`.** Unrestricted, `veil_destruct` also destructs the
+   `BitVec` parameters: `v : BitVec 4` becomes `v.toFin.val : ℕ` and `v.toFin.isLt`, the goal
+   `{ toFin := ⟨v.toFin.val, _⟩ } > 3#4 ∧ …` — a template over ℕ, and no `v` to pin.
+2. **The action's `ext.wp` in the first simp set.** `nextSimp` unfolds `step.ext.wp` only by
+   accident — `¬(c → post)` matches a negated-implication lemma through the `@[reducible]`
+   definition — and leaves `noop.ext.wp` folded, after which lean-smt fails on
+   `fun __veil_f => instFieldRepresentationIndividual Bool` ("SMT-LIB does not support lambdas").
+3. **No `mkInferNonemptyIfUntrustedTactic`** (private; only uninterpreted sorts need it, and the
+   command refuses modules that have any).
+
+### Polarity — why `¬ ¬ wp`, not the brief's `¬ wp`
+
+With `∀ …, ¬ wp ⊤ ⊥` the prefix leaves `⊢ v > 3#4 ∧ ¬v = 7#4 ∧ ¬False`: the enabledness as the
+*goal*. lean-smt proves by refutation (`negateGoal`), so its query would assert `¬ enabled` —
+samples of the disabled region. Worse, once `noop.ext.wp` unfolds its enabledness is `True` and
+`veil_simp` *closes* the goal, discarding the local context that is the symbol table. `sat trace`'s
+shape `∀ …, ¬ (formula to sample)` fixes both: the goal is `¬ enabled` (`False` for `noop`, never
+closed) and the query asserts `enabled`. A closed goal now means "never enabled" and is an error.
+The price is cosmetic: lean-smt's `smt_normalize` set does not strip `¬¬`, so `step`'s assertion
+reads `(not (not (and …)))`. The solver does not care; T2.2 compares value sets.
+
+### Symbol-naming convention observed
+
+- Parameters keep their binder names (`generating`, `now_ms`, `v`): `veil_intros` is
+  `unhygienic intros`, and the goal's binders are built with `mkIdent p.name`, not hygienic
+  quotation names (`th`/`st` likewise, else the fields would be `st✝.x`).
+- State fields are `st.<field>` (`elabVeilDestructSpecificHyp`: `Name.append name fieldName`), a
+  legal simple SMT symbol after `genUniqueFVarNames` (`quoteSymbol` leaves `.` unquoted).
+- lean-smt's `normalize` reverts every hint together with the locals it depends on and re-introduces
+  each `Bool` local as a `Prop` under a fresh binder name (`generating` ↦ `x✝`, `st.x` ↦ `x`).
+  `embedBool := false` does not change this — it is `normalize`, not `embedding`. `Result.map`
+  (new local ↦ old locals) recovers the origin; `LocalContext.setUserName` restores the names
+  before `genUniqueFVarNames`, and the sort is read from the *original* local (lean-smt declares the
+  `Prop` re-binding as `Bool`, which is what `ArgSort.bool` expects).
+- lean-smt declares only symbols reachable from the hints. `noop` mentions nothing; `step` never
+  mentions `generating`, `now_ms`, `st.x`. Missing state fields, `generating`, `now_ms` and
+  parameters are prepended as `declare-const`, in that order, with the two sort spellings above.
+
+### Generated templates (toy module, verbatim)
+
+`step`:
+```
+(set-logic ALL)
+(declare-const st.x Bool)
+(declare-const generating Bool)
+(declare-const now_ms (_ BitVec 64))
+(declare-const v (_ BitVec 4))
+(assert (not (not (and (bvugt v #b0011) (and (not (= v #b0111)) (not false))))))
+```
+`paramSyms = #[{ name := "v", sort := bv 4 }]`, `stateSyms = #[("st.x", "x", bool)]`,
+`generatingSym = "generating"`, `nowSym = "now_ms"`.
+
+`noop`:
+```
+(set-logic ALL)
+(declare-const st.x Bool)
+(declare-const generating Bool)
+(declare-const now_ms (_ BitVec 64))
+```
+`paramSyms = #[]`, same `stateSyms`/`generatingSym`/`nowSym`.
+
+`guard` (probe only, not in `PantherTest/Toy.lean`):
+```
+(set-logic ALL)
+(declare-const now_ms (_ BitVec 64))
+(declare-const k (_ BitVec 8))
+(declare-const st.x Bool)
+(declare-const generating Bool)
+(assert (not (not (and generating (and st.x (and (not (= k #b00000000)) (not false)))))))
+```
+
+### Rejected
+
+- The brief's string search for `forall`/`exists`/`∀` — replaced by a structural walk over
+  `Smt.Term` (`forallT`/`existsT`), plus rejection of `declare-sort`/`define-sort` (lean-smt's
+  fallback for untranslatable types), of function-sorted `declare`s, and of any declared symbol
+  that is not a tracked state field or parameter (the sampler could not pin it; a background-theory
+  constant would otherwise float freely between samples).
+- Running `#gen_tester` after `end M` from `namespace M` (the obvious probe shape) — impossible,
+  see `getCurrentModule` above; `PantherTest/Toy.lean` must carry `#gen_tester [step, noop]` before
+  `end Toy`.
+- Declaring the missing symbols through lean-smt's `Smt.Translate.Bool` type translator — it is
+  `scoped`, and activating a scoped attribute from inside an elaborator touches the environment;
+  the two spellings are copied instead.
+- A wrapper that keeps `simp` from closing an always-enabled goal — unnecessary once the polarity
+  is `sat trace`'s.
+
+Two facts for T2.2: `exec` of `step` with `v = 2` returns `[]` — an external `require` that fails
+*prunes* the path rather than raising an `assertionFailure` — and the `Inhabited
+(State FieldConcreteType)` instance extraction creates is not visible after `end M`; build states
+explicitly (`⟨false⟩`).
