@@ -5,7 +5,7 @@ spike's conclusions stay traceable to the evidence that produced them.
 
 | # | Ivy construct | Veil construct / gap | Evidence |
 |---|---|---|---|
-| 0 | Action parameter of an unbounded numeric sort (`nat`) | **Not supported.** A `veil module` action parameter type must have `Veil.Enumeration` and `Veil.FinEncodableInjOnly` instances, because `#gen_spec` derives both for the module's generated `Label` inductive. `Nat` has neither, and cannot (both instances enumerate the type). Convention: **`BitVec`/`Bool`/enum parameters only** — never `Nat`, `UInt8`, `Option`, or a structure. | `PantherTest/ProbeNatEnumeration.lean` module `ProbeNat`, outcome frozen with `#guard_msgs` |
+| 0 | Action parameter of an unbounded numeric sort (`nat`) | **Not supported.** A `veil module` action parameter type must have `Veil.Enumeration` and `Veil.FinEncodableInjOnly` instances, because `#gen_spec` derives both for the module's generated `Label` inductive. `Nat` has neither, and cannot (both instances enumerate the type); convention: BitVec/Bool/enum parameters only (never `Nat`, `UInt8`, `Option`, or a structure). | `PantherTest/ProbeNatEnumeration.lean` module `ProbeNat`, outcome frozen with `#guard_msgs` |
 | 0b | Action parameter of a fixed-width numeric sort (`bv[64]`, e.g. `now_ms`) | **Supported inline as `BitVec 64`** since the fork's fix to `typeExprToSyntax` (decision R13 below); before it, every inline `BitVec k` was rejected for a syntactic reason, at any `k`. Requires `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — supplied by `Panther/Nct/Instances.lean`. Separately, and *independently of how the type is spelled*, `Label`'s cardinality is the product of its parameters' cardinalities: `2 ^ 64` for a single `BitVec 64` parameter. That bounds which **tools** apply, not which types are legal. | `PantherTest/ProbeNatEnumeration.lean` module `ProbeBv64` (`#gen_spec` bare, label card pinned by `#guard_msgs in #eval`); `Veil/Frontend/DSL/State/Types.lean` `typeExprToSyntax`; `Veil/Core/Tools/ModelChecker/Concrete/Core.lean:105`, `:118` |
 
 ## Two independent constraints
@@ -33,8 +33,8 @@ error: failed to synthesize instance of type class
 
 Each carries a `Hint: Adding the command `deriving instance Veil.Enumeration for Nat` …`. The hint
 is a dead end for `Nat`: the derived instances enumerate the type, and `Nat` is infinite. AR-8 is
-confirmed — an unbounded numeric action parameter cannot be ported directly. The convention for the
-port is therefore **`BitVec`/`Bool`/enum parameters only**.
+confirmed — an unbounded numeric action parameter cannot be ported directly. Hence the port
+convention: BitVec/Bool/enum parameters only — never `Nat`, `UInt8`, `Option`, or a structure.
 
 ## Entry #0b — `BitVec 64` action parameter
 
@@ -73,8 +73,10 @@ for the spelling axis and never affected cardinality.
 
 Elaborating `ProbeBv64` needs `Veil.FinEncodable (BitVec n)`: Veil ships the
 `Veil.Enumeration (BitVec n)` instance (`Veil/Frontend/Std.lean`) but no `FinEncodable` counterpart.
-That instance is `Panther/Nct/Instances.lean`, imported from `Panther.lean` and from the probe;
-removing the import makes the probe fail with `failed to synthesize instance of type class` (×2).
+That instance is `Panther/Nct/Instances.lean`, imported from `Panther.lean` and from the probe.
+Measured post-patch by commenting the import out and rebuilding: `#gen_spec` then fails with
+`failed to synthesize instance of type class FinEncodableInjOnly (BitVec 64)` (×2) and the pinned
+`#eval` degrades to a `sorry`-dependent abort. The instance is load-bearing, not decoration.
 
 ### Cardinality: `2 ^ 64`, which scopes out the *concrete* model checker only
 
