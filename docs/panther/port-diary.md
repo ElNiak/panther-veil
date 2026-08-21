@@ -7,7 +7,9 @@ spike's conclusions stay traceable to the evidence that produced them.
 |---|---|---|---|
 | 0 | Action parameter of an unbounded numeric sort (`nat`) | **Not supported.** A `veil module` action parameter type must have `Veil.Enumeration` and `Veil.FinEncodableInjOnly` instances, because `#gen_spec` derives both for the module's generated `Label` inductive. `Nat` has neither, and cannot (both instances enumerate the type); convention: BitVec/Bool/enum parameters only (never `Nat`, `UInt8`, `Option`, or a structure). | `PantherTest/ProbeNatEnumeration.lean` module `ProbeNat`, outcome frozen with `#guard_msgs` |
 | 0b | Action parameter of a fixed-width numeric sort (`bv[64]`, e.g. `now_ms`) | **Supported inline as `BitVec 64`** since the fork's fix to `typeExprToSyntax` (decision R13 below); before it, every inline `BitVec k` was rejected for a syntactic reason, at any `k`. Requires `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — supplied by `Panther/Nct/Instances.lean`. Separately, and *independently of how the type is spelled*, `Label`'s cardinality is the product of its parameters' cardinalities: `2 ^ 64` for a single `BitVec 64` parameter. That bounds which **tools** apply, not which types are legal. | `PantherTest/ProbeNatEnumeration.lean` module `ProbeBv64` (`#gen_spec` bare, label card pinned by `#guard_msgs in #eval`); `Veil/Frontend/DSL/State/Types.lean` `typeExprToSyntax`; `Veil/Core/Tools/ModelChecker/Concrete/Core.lean:105`, `:118` |
+| 0c | Two or more action parameters where at least one has a fixed-width numeric sort — i.e. **every** action written to the D17 convention, since `(generating : Bool) (now_ms : bv[64])` already makes two | **Supported, but the width must be spelled `BitVec (nat_lit k)`.** A plain `BitVec 64` elaborates its width to `@OfNat.ofNat ℕ 64 (instOfNatNat 64)`; `typeExprToSyntax` renders that application back *without* `@`, so `ℕ` lands in the explicit raw-literal slot and elaboration fails. The rendered field-type syntax is computed-but-discarded when a constructor has one field and the `Label` one constructor, which is why entry #0b's single-parameter probes did not expose it. `nat_lit` keeps the width an `Expr.lit`, which is what the T0.3 patch already handles. Corrects #0b's scope; #0b's measurements stand as written. | `PantherTest/Toy.lean` (`step`/`noop`, `#gen_spec` bare); `Veil/Frontend/DSL/State/Types.lean:768` `typeExprToSyntax`, `:804` `mkLocalEncodeSyntax`, `:792` `mkCtorCardSyntax`, `:850`; standalone repro below |
 | 1 | Ivy's per-action generator loop, ported as an in-process cvc5 session (`Panther/Nct/Smt/Session.lean`) | **Supported**, but the `InputParser` incremental idiom does not terminate on `InputParser.isDone`, and three lean-cvc5 signatures differ from what the task brief assumed. Bit-vector values decode through `Term.getBitVectorValue` base 2; the printed-term fallback is dead weight for bitvectors. Full detail below. | `PantherTest/Session.lean` (`#guard_msgs in #eval`, pinned to `sat 5`); `.lake/packages/cvc5/cvc5.lean:579`, `:2191`, `:2602`, `:2620`, `:1652`, `:1660`, `:2644`; `.lake/packages/cvc5/cvc5Test/Unit/ApiInputParser.lean:56-62`, `:87-107`; `.lake/packages/smt/Smt/Reconstruct.lean:271-278` |
+| 2 | toy sampler latency | **0.064 ms/sample** — 64 ms for 1000 `Sampler.sample` calls against `PantherTest.Toy.stepTemplate`, one parameter (`step_v : BitVec 4`), one long-lived session, seed 42, on arm64 (Apple Silicon, Darwin 25.6.0). 302 of the 1000 draws needed one unsat-core relaxation, against a theoretical 5/16 = 31.25% of proposals landing outside the `require`. | `PantherTest/Sampler.lean` final `#eval` (unguarded); build log line `PantherTest/Sampler.lean:47:0` |
 
 ## Two independent constraints
 
@@ -117,6 +119,74 @@ enums; what changes is which tool you point at a module that uses a wide one.
 > for relations and `ExtTreeMap` for functions, so nothing selects it implicitly. Do not request the
 > `BitVecAsFinset` representation for a field indexed by a wide bitvector.
 
+## Entry #0c — the width spelling, on any action with two or more parameters
+
+Entry #0b's conclusion — "inline `BitVec k` action parameters work" — was measured on
+`ProbeNat`/`ProbeBv64`, whose actions take exactly one parameter. That is the one shape in which the
+remaining half of the bug is invisible. Writing the first module to the D17 convention exposed it:
+
+```
+error: Application type mismatch: The argument
+  ℕ
+has type
+  Type
+of sort `Type 1` but is expected to have type
+  ℕ
+of sort `Type` in the application
+  @OfNat.ofNat ?m.107 ℕ
+```
+
+six times, all reported at `#gen_spec`.
+
+The width of a source-level `BitVec 64` is **not** a raw literal. Dumping the `Label` field type of
+a module that does elaborate (`action step (v : BitVec 4)`) gives:
+
+```lean
+Expr.app (Expr.const `BitVec [])
+  (Expr.app (Expr.app (Expr.app (Expr.const `OfNat.ofNat [Level.zero]) (Expr.const `Nat []))
+    (Expr.lit (Literal.natVal 4)))
+    (Expr.app (Expr.const `instOfNatNat []) (Expr.lit (Literal.natVal 4))))
+```
+
+`typeExprToSyntax` (`Veil/Frontend/DSL/State/Types.lean:768`) walks that `.app` spine and rebuilds it
+as an application *without* `@`, so `ℕ` — the implicit type argument — is handed to `OfNat.ofNat`'s
+first **explicit** parameter, the raw literal `n`. The standalone repro needs no Veil module at all:
+
+```lean
+open Veil in
+#check (FinEncodableInjOnly.card (κ := BitVec (OfNat.ofNat ℕ 4 (instOfNatNat 4))))
+-- error: … in the application @OfNat.ofNat ?m.1 ℕ
+```
+
+The T0.3 patch (`| .lit (.natVal n) => …`) removed the `throwError` raised by the *nested* literal
+inside that `OfNat` application, but the syntax it then produces is ill-formed. The mismatch stays
+latent because the rendered field-type syntax is only *elaborated* when it appears inside
+`FinEncodableInjOnly.card (κ := τ)`, which `mkLocalEncodeSyntax` (`:804`) emits for a constructor's
+second and later fields and `mkCtorCardSyntax` (`:792`) emits for a constructor's offset — neither of
+which fires for a `Label` with one single-field constructor. Measured, all with
+`import Panther.Nct.Instances` present:
+
+| action parameters | `#gen_spec` |
+|---|---|
+| `(v : BitVec 4)` | ok |
+| `(now_ms : BitVec 64)` | ok |
+| `(b : Bool)` | ok |
+| `(b : Bool) (v : BitVec 4)` | **error** |
+| `(v : BitVec 4) (w : BitVec 4)` | **error** |
+| `(generating : Bool) (now_ms : BitVec 64)` | **error** |
+
+D17 puts `(generating : Bool) (now_ms : BitVec 64)` in front of every exported action, so every
+conventional action has at least two `Label` fields and every one of them would hit this.
+
+**Resolution: spell the width `BitVec (nat_lit k)`.** `nat_lit` forces an `Expr.lit (.natVal k)`,
+which is exactly the shape the T0.3 patch renders correctly, and it keeps the parameter inline as
+D17 requires. Verified on the two-action, three-parameter shape that failed. Two alternatives were
+rejected: `abbrev Bv64 := BitVec 64` (also verified working, by keeping the field type a `.const`)
+contradicts D17 and #0b; and reducing Nat-valued sub-expressions inside `typeExprToSyntax`
+(`if let some n ← Meta.evalNat e then return numeral`) is the real upstream fix but is a second edit
+under `Veil/`, out of scope for this task. **Worth reporting upstream together with the T0.3 patch —
+the two are halves of one bug.**
+
 ## Entry #1 — cvc5 session API facts
 
 What `Panther/Nct/Smt/Session.lean` (T1.2) had to know about lean-cvc5 at the pin (`ef0efbf`,
@@ -186,3 +256,28 @@ that are neither bit-vector nor boolean values.
 `String.Slice`, which has no `splitOn` and whose `length` is deprecated. Convert with
 `String.Slice.copy` (`Init/Data/String/Basic.lean:816`). `String.dropRight` is deprecated in favour
 of `String.dropEnd`, which returns a `String.Slice` carrying `toNat?`.
+
+## Entry #2 — toy sampler latency
+
+First wall-clock number for the ported generator loop, measured by the unguarded `#eval` at the end
+of `PantherTest/Sampler.lean` and read from the build log:
+
+```
+info: PantherTest/Sampler.lean:47:0: latency 64ms / 1000 samples = 0.064000 ms/sample; relaxations 302
+```
+
+1000 `Sampler.sample` calls, one parameter (`step_v : BitVec 4`), one session reused across all
+1000 (each call is a `push`/`pop` pair), seed 42, `uname -m` = `arm64` (Apple Silicon, Darwin
+25.6.0). **0.064 ms/sample.**
+
+The relaxation count is the useful second number: 302 of the 1000 draws proposed a value outside
+`step`'s `require` and needed exactly one unsat-core retraction before the solver committed. The
+legal set has 11 of 16 inhabitants, so 5/16 = 31.25% of uniform proposals are expected to be
+illegal; 30.2% observed. It is also the positive evidence that the core filter actually removes a
+member — a filter that matched nothing would leave `assumptions` unchanged and spin the `repeat`
+loop forever rather than fail.
+
+Caveat on what this number does and does not cover: a single unconstrained 4-bit parameter over a
+5-line template is the cheapest possible query. It bounds the per-call overhead of the Lean/cvc5
+boundary (term construction, `checkSatAssuming`, `getValue`, `push`/`pop`), not the solve time of a
+real protocol template.
