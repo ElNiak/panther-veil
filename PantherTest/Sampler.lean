@@ -42,6 +42,30 @@ def distinctSorted (xs : List Nat) : List Nat :=
   let (r, _) ← Sampler.sample s #[{ name := "y", sort := .bv 2 }] (mkStdGen 1)
   IO.println s!"disabled {r.isNone}"
 
+/-- info: recovered true; legal true; balanced true -/
+#guard_msgs in
+#eval show IO Unit from do
+  let tm ← cvc5.Env.runIO cvc5.TermManager.new
+  let s ← Session.create tm PantherTest.Toy.stepTemplate 7
+  let bad : Array ArgSpec :=
+    #[{ name := "step_v", sort := .bv 4 }, { name := "absent", sort := .bv 4 }]
+  let recovered ← show IO Bool from do
+    try
+      let _ ← Sampler.sample s bad (mkStdGen 7)
+      pure false
+    catch _ => pure true
+  let (r, _) ← Sampler.sample s #[{ name := "step_v", sort := .bv 4 }] (mkStdGen 7)
+  let legal := match r with | some { values := #[.bv _ n], .. } => allowed n | _ => false
+  -- A scope `sample` failed to pop leaves the solver one level deep, where this extra `pop`
+  -- succeeds; at level 0 cvc5 refuses it. That is what makes the leak observable at all —
+  -- the leaked selector is a fresh constant each call, so it constrains no later sample.
+  let balanced ← show IO Bool from do
+    try
+      s.pop
+      pure false
+    catch _ => pure true
+  IO.println s!"recovered {recovered}; legal {legal}; balanced {balanced}"
+
 -- Unguarded on purpose: the wall-clock number varies per machine, and the build log is where the
 -- port diary's latency entry is read from.
 #eval show IO Unit from do
