@@ -4,10 +4,23 @@ import Panther.Nct.Instances
 /-!
 Probe A (task T0.3): which action-parameter types can a `veil module` carry?
 
-Both `#gen_spec` calls below are expected to fail; `#guard_msgs` pins the exact diagnostics so a
-regression (or an upstream fix) shows up as a build failure. `Panther.Nct.Instances` is imported
-deliberately: it proves the `BitVec` failure is *not* a missing `Veil.FinEncodable` instance.
-See `docs/panther/port-diary.md` entries #0 and #0b.
+Two independent constraints govern the answer, and this file pins one measurement for each.
+
+* **Spelling.** `#gen_spec` derives `Veil.Enumeration` and `Veil.FinEncodableInjOnly` for the
+  module's generated `Label` inductive, and the deriving handler must render each label field's
+  type back to syntax. `ProbeNat` pins the outcome for `Nat`: rejected, because neither instance
+  exists (and cannot — `Nat` is infinite). `ProbeBv64` pins the outcome for an inline `BitVec 64`:
+  accepted, but only since the fix to `typeExprToSyntax` that renders natural-number literals;
+  before it, every inline `BitVec k` was rejected regardless of `k`. Elaborating `ProbeBv64` needs
+  `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — hence the deliberate import
+  of `Panther.Nct.Instances`, without which this file no longer compiles.
+* **Cardinality.** `Label`'s derived `card` is the product of its parameters' cardinalities, and
+  Veil's *concrete* model checker allocates an array of that size eagerly. The `#eval` below pins
+  `ProbeBv64.Label`'s card at `2 ^ 64`, which is what puts concrete `#model_check` out of scope for
+  any module with a wide parameter. Symbolic tools (`#gen_spec`, `sat trace`) and the executable
+  `NextAct.extracted` path are unaffected.
+
+See `docs/panther/port-diary.md` entries #0 and #0b for the full record.
 
 The `Hint:` lines exceed the project's 100-column limit because `#guard_msgs` compares the
 docstring against the compiler's message verbatim; rewrapping them would break the guard.
@@ -51,7 +64,9 @@ action tick (t : BitVec 64) {
   y := true
 }
 invariant [trivial] True
-/-- error: typeExprToSyntax: unsupported expression kind 64 -/
-#guard_msgs in
 #gen_spec
 end ProbeBv64
+
+/-- info: 18446744073709551616 -/
+#guard_msgs in
+#eval Veil.FinEncodableInjOnly.card (κ := ProbeBv64.Label)

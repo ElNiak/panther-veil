@@ -2,8 +2,8 @@ import Veil
 
 namespace Panther.Nct
 
-/-- `Veil.FinEncodable` for fixed-width bitvectors, needed because Veil ships
-`Veil.Enumeration (BitVec n)` (`Veil/Frontend/Std.lean:257`) but no `FinEncodable` counterpart,
+/-- `Veil.FinEncodable` for fixed-width bitvectors, needed because Veil ships the
+`Veil.Enumeration (BitVec n)` instance (`Veil/Frontend/Std.lean`) but no `FinEncodable` counterpart,
 so a `veil module` action taking a `BitVec n` parameter has no encoding for the derived
 `FinEncodableInjOnly` instance on its `Label` type. `BitVec n` is a structure wrapping
 `Fin (2 ^ n)`, so both round-trips hold definitionally. -/
