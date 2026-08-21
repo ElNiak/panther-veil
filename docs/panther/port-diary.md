@@ -198,8 +198,11 @@ the two are halves of one bug.**
 
 What `Panther/Nct/Smt/Session.lean` (T1.2) had to know about lean-cvc5 at the pin (`ef0efbf`,
 cvc5 1.3.2) that was not obvious from the outside. All line numbers are in
-`.lake/packages/cvc5/cvc5.lean` unless stated otherwise. Every fact below is either quoted from a
-signature or was established by executing the session — nothing here is inferred.
+`.lake/packages/cvc5/cvc5.lean` unless stated otherwise. Most facts below are quoted from a
+signature or were established by executing the session; the one exception is the `#b0101`
+bit-vector padding width claim, which the controller's reviewer confirmed by hand with the cvc5
+CLI during fix round 1 (2026-08-21) and which is now pinned mechanically by
+`PantherTest/Session.lean`'s `sat 4 5` guard (the width `4` alongside the value `5`).
 
 ### `InputParser.isDone` is the wrong loop condition
 
@@ -228,7 +231,7 @@ Both canonical loops in the tree instead terminate on the null command:
 | `InputParser.new` (`:579`) | `(solver : Solver) → (sm : Option SymbolManager := none) → Env InputParser` | the symbol manager must be wrapped: `InputParser.new solver (some sm)` |
 | `InputParser.setIncrementalStringInput` (`:2602`) | `InputParser → (lang : InputLanguage := .SMT_LIB_2_6) → (name : String := "lean-cvc5") → Env Unit` | both trailing arguments are defaulted; passed `(name := "panther-nct")` so parse errors name the source, mirroring the cvc5 unit tests' `(name := "input_parser_black")` |
 | `TermManager.mkBitVector` (`:2191`) | `TermManager → (size : UInt32) → (val : UInt64 := 0) → Env Term` | **no adaptation needed** — `mkBitVector w.toUInt32 n.toUInt64` already matches; the only defaulted argument *is* `val` |
-| `Command.invoke` (`:2540`) | `Command → Solver → SymbolManager → Env String` | returns the command's output string, so the result is discarded with `let _ ←` |
+| `Command.invoke` (`:2540`) | `Command → Solver → SymbolManager → Env String` | returns the command's output string; cvc5 reports invoke-time failures (e.g. a duplicate `declare-const`) as a `(error ...)` string on this output rather than by throwing, so `parseAll` (fix round 1) checks it with `out.startsWith "(error"` instead of discarding it |
 | `Env.runIO` (`:2476`) | `Env α → IO α` | the whole `IO`-facing surface of `Session` is `Env.runIO` over an `Env` action |
 
 ### Accepted option names
@@ -263,6 +266,15 @@ that are neither bit-vector nor boolean values.
 `String.Slice`, which has no `splitOn` and whose `length` is deprecated. Convert with
 `String.Slice.copy` (`Init/Data/String/Basic.lean:816`). `String.dropRight` is deprecated in favour
 of `String.dropEnd`, which returns a `String.Slice` carrying `toNat?`.
+
+### R18 — enum values are out of the SMT-visible surface (2026-08-21)
+
+Controller ruling on fix round 1: Veil enums never reach the SMT bridge in this spike. The minip
+port encodes tags as `BitVec 8`, so no enum-typed action parameter will exist for
+`Session.mkValue`/`Session.value` to round-trip. `ArgSort.enum`/`Value.enum` stay in `Types.lean`
+(the plan's §C.3 names are frozen), but `Session.mkValue (.enum _)` now throws instead of minting
+an `Integer` term that nothing downstream expects. Task T2.1's `#gen_tester` will reject
+enum-typed action parameters outright rather than emit a template that hits this throw at runtime.
 
 ## Entry #2 — toy sampler latency
 

@@ -19,16 +19,21 @@ def defaultOptions (seed : Nat) : List (String × String) :=
    ("produce-unsat-assumptions", "true"),
    ("seed", toString seed), ("sat-random-seed", toString seed)]
 
-private def parseAll (parser : InputParser) (solver : Solver) (sm : SymbolManager) : Env Unit := do
+private def parseAll
+    (parser : InputParser) (solver : Solver) (sm : SymbolManager) (template : String) :
+    IO Unit := do
   -- `isDone` stays false until a null command has actually been read, so terminate on the null
   -- command as `cvc5Test/Unit/ApiInputParser.lean` and lean-smt's `runQuery` both do.
   repeat
-    match ← parser.nextCommand? with
-    | some cmd => let _ ← cmd.invoke solver sm
+    match ← Env.runIO (parser.nextCommand?) with
+    | some cmd =>
+      let out ← Env.runIO (cmd.invoke solver sm)
+      if out.startsWith "(error" then
+        throw <| IO.userError s!"template command failed: {out}\ntemplate:\n{template}"
     | none => break
 
-def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO Session :=
-  Env.runIO do
+def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO Session := do
+  let (solver, sm, parser) ← Env.runIO do
     let solver ← Solver.new tm
     for (k, v) in defaultOptions seed do
       solver.setOption k v
@@ -36,11 +41,14 @@ def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO
     let parser ← InputParser.new solver (some sm)
     parser.setIncrementalStringInput (name := "panther-nct")
     parser.appendIncrementalStringInput template
-    parseAll parser solver sm
+    pure (solver, sm, parser)
+  parseAll parser solver sm template
+  let symbols ← Env.runIO do
     let mut symbols : Std.HashMap String Term := {}
     for t in (← sm.getDeclaredTerms) do
       symbols := symbols.insert (toString t) t
-    return { tm, solver, sm, symbols }
+    pure symbols
+  return { tm, solver, sm, symbols }
 
 def Session.sym! (s : Session) (name : String) : IO Term :=
   match s.symbols[name]? with
@@ -63,7 +71,9 @@ def Session.mkSelector (s : Session) (name : String) : IO Term := Env.runIO do
 def Session.mkValue (s : Session) : Value → IO Term
   | .bv w n => Env.runIO (s.tm.mkBitVector w.toUInt32 n.toUInt64)
   | .bool b => Env.runIO (s.tm.mkBoolean b)
-  | .enum i => Env.runIO (s.tm.mkIntegerOfString (toString i))
+  | .enum _ =>
+    throw <| IO.userError
+      "enum sorts are not supported by the SMT bridge in this spike; encode enums as BitVec tags"
 
 /-- Parse cvc5's printed value: `#b0101`, `#x1f`, `true`/`false`, `(_ bv5 4)`. -/
 def decodePrinted (s : String) : Option Value :=
