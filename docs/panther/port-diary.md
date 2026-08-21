@@ -6,7 +6,7 @@ spike's conclusions stay traceable to the evidence that produced them.
 | # | Ivy construct | Veil construct / gap | Evidence |
 |---|---|---|---|
 | 0 | Action parameter of an unbounded numeric sort (`nat`) | **Not supported.** A `veil module` action parameter type must have `Veil.Enumeration` and `Veil.FinEncodableInjOnly` instances, because `#gen_spec` derives both for the module's generated `Label` inductive. `Nat` has neither, and cannot (both instances enumerate the type); convention: BitVec/Bool/enum parameters only (never `Nat`, `UInt8`, `Option`, or a structure). | `PantherTest/ProbeNatEnumeration.lean` module `ProbeNat`, outcome frozen with `#guard_msgs` |
-| 0b | Action parameter of a fixed-width numeric sort (`bv[64]`, e.g. `now_ms`) | **Supported inline as `BitVec 64`** since the fork's fix to `typeExprToSyntax` (decision R13 below); before it, every inline `BitVec k` was rejected for a syntactic reason, at any `k`. Requires `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — supplied by `Panther/Nct/Instances.lean`. Separately, and *independently of how the type is spelled*, `Label`'s cardinality is the product of its parameters' cardinalities: `2 ^ 64` for a single `BitVec 64` parameter. That bounds which **tools** apply, not which types are legal. | `PantherTest/ProbeNatEnumeration.lean` module `ProbeBv64` (`#gen_spec` bare, label card pinned by `#guard_msgs in #eval`); `Veil/Frontend/DSL/State/Types.lean` `typeExprToSyntax`; `Veil/Core/Tools/ModelChecker/Concrete/Core.lean:105`, `:118` |
+| 0b | Action parameter of a fixed-width numeric sort (`bv[64]`, e.g. `now_ms`) | **Supported inline as `BitVec 64`** since the fork's fix to `typeExprToSyntax` (decision R13 below); before it, every inline `BitVec k` was rejected for a syntactic reason, at any `k`. Requires `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — supplied by `Panther/Nct/Instances.lean`. Separately, and *independently of how the type is spelled*, `Label`'s cardinality is the product of its parameters' cardinalities: `2 ^ 64` for a single `BitVec 64` parameter. That bounds which **tools** apply, not which types are legal. **Scope corrected by #0c: "supported inline as `BitVec 64`" holds only while the action's `Label` constructor has a single field and the `Label` a single constructor, which is true of this row's probes and of no action written to the D17 convention; those need `BitVec (nat_lit 64)`.** | `PantherTest/ProbeNatEnumeration.lean` module `ProbeBv64` (`#gen_spec` bare, label card pinned by `#guard_msgs in #eval`); `Veil/Frontend/DSL/State/Types.lean` `typeExprToSyntax`; `Veil/Core/Tools/ModelChecker/Concrete/Core.lean:105`, `:118` |
 | 0c | Two or more action parameters where at least one has a fixed-width numeric sort — i.e. **every** action written to the D17 convention, since `(generating : Bool) (now_ms : bv[64])` already makes two | **Supported, but the width must be spelled `BitVec (nat_lit k)`.** A plain `BitVec 64` elaborates its width to `@OfNat.ofNat ℕ 64 (instOfNatNat 64)`; `typeExprToSyntax` renders that application back *without* `@`, so `ℕ` lands in the explicit raw-literal slot and elaboration fails. The rendered field-type syntax is computed-but-discarded when a constructor has one field and the `Label` one constructor, which is why entry #0b's single-parameter probes did not expose it. `nat_lit` keeps the width an `Expr.lit`, which is what the T0.3 patch already handles. Corrects #0b's scope; #0b's measurements stand as written. | `PantherTest/Toy.lean` (`step`/`noop`, `#gen_spec` bare); `Veil/Frontend/DSL/State/Types.lean:768` `typeExprToSyntax`, `:804` `mkLocalEncodeSyntax`, `:792` `mkCtorCardSyntax`, `:850`; standalone repro below |
 | 1 | Ivy's per-action generator loop, ported as an in-process cvc5 session (`Panther/Nct/Smt/Session.lean`) | **Supported**, but the `InputParser` incremental idiom does not terminate on `InputParser.isDone`, and three lean-cvc5 signatures differ from what the task brief assumed. Bit-vector values decode through `Term.getBitVectorValue` base 2; the printed-term fallback is dead weight for bitvectors. Full detail below. | `PantherTest/Session.lean` (`#guard_msgs in #eval`, pinned to `sat 5`); `.lake/packages/cvc5/cvc5.lean:579`, `:2191`, `:2602`, `:2620`, `:1652`, `:1660`, `:2644`; `.lake/packages/cvc5/cvc5Test/Unit/ApiInputParser.lean:56-62`, `:87-107`; `.lake/packages/smt/Smt/Reconstruct.lean:271-278` |
 | 2 | toy sampler latency | **0.064 ms/sample** — 64 ms for 1000 `Sampler.sample` calls against `PantherTest.Toy.stepTemplate`, one parameter (`step_v : BitVec 4`), one long-lived session, seed 42, on arm64 (Apple Silicon, Darwin 25.6.0). 302 of the 1000 draws needed one unsat-core relaxation, against a theoretical 5/16 = 31.25% of proposals landing outside the `require`. | `PantherTest/Sampler.lean` final `#eval` (unguarded); build log line `PantherTest/Sampler.lean:47:0` |
@@ -166,14 +166,21 @@ second and later fields and `mkCtorCardSyntax` (`:792`) emits for a constructor'
 which fires for a `Label` with one single-field constructor. Measured, all with
 `import Panther.Nct.Instances` present:
 
-| action parameters | `#gen_spec` |
+| module shape | `#gen_spec` |
 |---|---|
-| `(v : BitVec 4)` | ok |
-| `(now_ms : BitVec 64)` | ok |
-| `(b : Bool)` | ok |
-| `(b : Bool) (v : BitVec 4)` | **error** |
-| `(v : BitVec 4) (w : BitVec 4)` | **error** |
-| `(generating : Bool) (now_ms : BitVec 64)` | **error** |
+| one action, `(v : BitVec 4)` | ok |
+| one action, `(now_ms : BitVec 64)` | ok |
+| one action, `(b : Bool)` | ok |
+| one action, `(b : Bool) (v : BitVec 4)` | **error** |
+| one action, `(v : BitVec 4) (w : BitVec 4)` | **error** |
+| one action, `(generating : Bool) (now_ms : BitVec 64)` | **error** |
+| **two** actions, `(v : BitVec 4)` and `(w : BitVec 4)` — one field each | **error** |
+
+The last row is the discriminating one: two single-field constructors also fail, so the trigger is
+"≥2 fields **or** ≥2 constructors", not the field count alone. `mkLocalEncodeSyntax`'s single-field
+case is `(FinEncodableInjOnly.encode ($f)).val`, which uses no type syntax at all; the second
+constructor is what forces `mkCtorCardSyntax` to embed the *first* constructor's field type as an
+offset.
 
 D17 puts `(generating : Bool) (now_ms : BitVec 64)` in front of every exported action, so every
 conventional action has at least two `Label` fields and every one of them would hit this.
