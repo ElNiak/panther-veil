@@ -763,12 +763,17 @@ open Lean Meta Elab Term Command Deriving
 open Lean.Parser.Term (matchAltExpr matchDiscr matchAlt)
 
 /-- Convert a simple type `Expr` to `Syntax`, mapping parameter fvars to `header.argNames`.
-    Handles `const`, `app`, `fvar`, `mdata`, `sort`, and natural-number literals. Sufficient for
-    field types of simple (non-indexed, non-recursive) inductive types. -/
+    Handles `const`, `app`, `fvar`, `mdata`, `sort`, and natural numerals — both `OfNat.ofNat`
+    applications and raw literals. Sufficient for field types of simple (non-indexed,
+    non-recursive) inductive types. -/
 private partial def typeExprToSyntax (paramFvars : Array Expr) (argNames : Array Name) (e : Expr) : TermElabM Term := do
   -- Check if it's a parameter fvar
   for i in [:paramFvars.size] do
     if paramFvars[i]! == e then return ⟨mkIdent argNames[i]!⟩
+  -- A source-level numeral such as the width in `BitVec 64` elaborates to
+  -- `@OfNat.ofNat ℕ 64 (instOfNatNat 64)`; the `.app` arm below would re-render that spine
+  -- without `@`, putting `ℕ` in `ofNat`'s explicit literal slot. Emit the numeral instead.
+  if let some n := e.nat? then return (← `($(Syntax.mkNumLit (toString n))))
   match e with
   | .const name lvls =>
     if lvls.isEmpty then `($(mkCIdent name))

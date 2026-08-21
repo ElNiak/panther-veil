@@ -6,8 +6,9 @@ The spike's first `veil module` written to the port convention (plan decision D1
 action leads with `(generating : Bool) (now_ms : BitVec 64)`, and `stepTemplate` below is the
 hand-written stand-in for what `#gen_tester` will emit for `step`.
 
-Two spellings here are forced by the toolchain, not chosen; see `docs/panther/port-diary.md`
-entries #0c and #1.
+One spelling here is forced by the toolchain, not chosen: an action with an empty body must be
+written `{ pure () }`, since Veil's `procedureDefinition` wraps a `doSeq` and a `doSeq` cannot be
+empty. See `docs/panther/port-diary.md` entry #3; entry #0c records why the widths are plain again.
 -/
 
 -- `generating` and `now_ms` are consumed by the tester runtime, never by an action body, so every
@@ -19,15 +20,12 @@ individual x : Bool
 #gen_state
 after_init { x := false }
 
--- `nat_lit` is load-bearing: a plain `64` elaborates to `@OfNat.ofNat ℕ 64 (instOfNatNat 64)`,
--- which `#gen_spec`'s `FinEncodableInjOnly` deriving handler renders back to syntax without `@`,
--- putting `ℕ` in the raw-literal slot. `nat_lit` keeps the width an `Expr.lit`.
-action step (generating : Bool) (now_ms : BitVec (nat_lit 64)) (v : BitVec (nat_lit 4)) {
+action step (generating : Bool) (now_ms : BitVec 64) (v : BitVec 4) {
   require v > 3 ∧ v ≠ 7
   x := true
 }
 
-action noop (generating : Bool) (now_ms : BitVec (nat_lit 64)) { pure () }
+action noop (generating : Bool) (now_ms : BitVec 64) { pure () }
 
 invariant [trivial] True
 #gen_spec

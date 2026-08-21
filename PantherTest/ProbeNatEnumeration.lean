@@ -9,18 +9,21 @@ Two independent constraints govern the answer, and this file pins one measuremen
 * **Spelling.** `#gen_spec` derives `Veil.Enumeration` and `Veil.FinEncodableInjOnly` for the
   module's generated `Label` inductive, and the deriving handler must render each label field's
   type back to syntax. `ProbeNat` pins the outcome for `Nat`: rejected, because neither instance
-  exists (and cannot — `Nat` is infinite). `ProbeBv64` pins the outcome for an inline `BitVec 64`:
-  accepted, but only since the fix to `typeExprToSyntax` that renders natural-number literals;
-  before it, every inline `BitVec k` was rejected regardless of `k`. Elaborating `ProbeBv64` needs
-  `Veil.FinEncodable (BitVec n)`, which upstream Veil does not ship — hence the deliberate import
-  of `Panther.Nct.Instances`, without which this file no longer compiles.
+  exists (and cannot — `Nat` is infinite). `ProbeBv64` pins the outcome for an inline `BitVec 64`
+  on a `Label` with one constructor of one field, and `ProbeBvArity` pins it on the shape that
+  actually forces the field type to be rendered: two actions, one of them with three fields.
+  Both are accepted only since `typeExprToSyntax` learned to emit numerals — the raw-literal half
+  of that fix left the `OfNat.ofNat` half broken, which no single-parameter probe could expose
+  (diary #0c). Elaborating them needs `Veil.FinEncodable (BitVec n)`, which upstream Veil does not
+  ship — hence the deliberate import of `Panther.Nct.Instances`, without which this file no longer
+  compiles.
 * **Cardinality.** `Label`'s derived `card` is the product of its parameters' cardinalities, and
   Veil's *concrete* model checker allocates an array of that size eagerly. The `#eval` below pins
   `ProbeBv64.Label`'s card at `2 ^ 64`, which is what puts concrete `#model_check` out of scope for
   any module with a wide parameter. Symbolic tools (`#gen_spec`, `sat trace`) and the executable
   `NextAct.extracted` path are unaffected.
 
-See `docs/panther/port-diary.md` entries #0 and #0b for the full record.
+See `docs/panther/port-diary.md` entries #0, #0b and #0c for the full record.
 
 The `Hint:` lines exceed the project's 100-column limit because `#guard_msgs` compares the
 docstring against the compiler's message verbatim; rewrapping them would break the guard.
@@ -70,3 +73,22 @@ end ProbeBv64
 /-- info: 18446744073709551616 -/
 #guard_msgs in
 #eval Veil.FinEncodableInjOnly.card (κ := ProbeBv64.Label)
+
+veil module ProbeBvArity
+individual z : Bool
+#gen_state
+after_init { z := false }
+
+action wide (generating : Bool) (now_ms : BitVec 64) (v : BitVec 4) {
+  require v > 3 ∧ now_ms > 0
+  z := generating
+}
+
+action narrow (generating : Bool) (now_ms : BitVec 64) {
+  require now_ms > 0
+  z := generating
+}
+
+invariant [trivial] True
+#gen_spec
+end ProbeBvArity
