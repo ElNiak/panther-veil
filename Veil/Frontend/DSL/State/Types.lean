@@ -763,8 +763,8 @@ open Lean Meta Elab Term Command Deriving
 open Lean.Parser.Term (matchAltExpr matchDiscr matchAlt)
 
 /-- Convert a simple type `Expr` to `Syntax`, mapping parameter fvars to `header.argNames`.
-    Handles `const`, `app`, `fvar`, `sort`, `bvar`, and `mdata`. Sufficient for field types
-    of simple (non-indexed, non-recursive) inductive types. -/
+    Handles `const`, `app`, `fvar`, `mdata`, `sort`, and natural-number literals. Sufficient for
+    field types of simple (non-indexed, non-recursive) inductive types. -/
 private partial def typeExprToSyntax (paramFvars : Array Expr) (argNames : Array Name) (e : Expr) : TermElabM Term := do
   -- Check if it's a parameter fvar
   for i in [:paramFvars.size] do
@@ -780,6 +780,8 @@ private partial def typeExprToSyntax (paramFvars : Array Expr) (argNames : Array
   | .fvar id => `($(mkIdent (← id.getUserName)))
   | .mdata _ e' => typeExprToSyntax paramFvars argNames e'
   | .sort .. => `(Type _)
+  -- A numeric argument such as the width in `BitVec 64` is a raw literal, not a `const`.
+  | .lit (.natVal n) => `($(Syntax.mkNumLit (toString n)))
   | _ => throwError "typeExprToSyntax: unsupported expression kind {e}"
 
 /-- Generate the cardinality expression for a constructor's fields, matching
