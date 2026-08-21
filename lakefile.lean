@@ -88,11 +88,23 @@ target widgetJsAll pkg : Unit :=
 target widgetJsAllDev pkg : Unit :=
   widgetJsAllTarget pkg (isDev := true)
 
+/-- Offline substitute for `widgetJsAll`: copies the committed, prebuilt widget bundle so the
+`include_str` in `Veil/Core/UI/**` resolves without Node. Refresh `vendor/widget/` whenever
+`widget/src` changes upstream (run `lake build widgetJsAll` on a machine with Node, copy).
+Select it with `lake -R -KskipWidget=1 <target>`: Lake stores `-K` options in the lakefile trace
+and only re-reads them when reconfiguring, so a plain `-K` on an already-configured workspace is
+silently ignored. -/
+target widgetJsVendored pkg : Unit := Job.async do
+  let dst := pkg.buildDir / "js"
+  IO.FS.createDirAll dst
+  for f in (← (pkg.dir / "vendor" / "widget").readDir) do
+    copyFile f.path (dst / f.fileName)
+
 @[default_target]
 lean_lib «Veil» {
   globs := #[`Veil, .submodules `Veil]
   -- precompileModules := true
-  needs := #[widgetJsAll]
+  needs := if (get_config? skipWidget).isSome then #[widgetJsVendored] else #[widgetJsAll]
 }
 
 @[default_target, test_driver]
@@ -198,3 +210,12 @@ where
     let stderr ← IO.ofExcept stderrTask.get
     let elapsed := (← IO.monoMsNow) - startTime
     return (timedOut, elapsed, exitCode, stdout, stderr)
+
+lean_lib Panther where
+  roots := #[`Panther]
+
+lean_lib PantherTest where
+  roots := #[`PantherTest]
+
+lean_exe panther_veil_minip where
+  root := `Panther.Protocols.Minip.Main

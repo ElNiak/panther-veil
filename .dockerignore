@@ -1,0 +1,6 @@
+.lake/
+widget/node_modules/
+.git/
+Benchmarks/
+Examples/
+docs/
