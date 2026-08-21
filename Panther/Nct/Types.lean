@@ -3,18 +3,21 @@ import Veil.Core.Tools.ModelChecker.ExecutionOutcome
 
 namespace Panther.Nct
 
+/-- The SMT sort of an action parameter or state field. -/
 inductive ArgSort where
   | bv (width : Nat)
   | bool
   | enum (card : Nat)
 deriving Repr, BEq, Inhabited
 
+/-- A concrete value sampled from, or read back through, the SMT bridge. -/
 inductive Value where
   | bv (width : Nat) (val : Nat)
   | bool (b : Bool)
   | enum (idx : Nat)
 deriving Repr, BEq, Inhabited
 
+/-- One named, sorted parameter of an `ActionTemplate`. -/
 structure ArgSpec where
   name : String
   sort : ArgSort

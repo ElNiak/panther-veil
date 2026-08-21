@@ -5,6 +5,8 @@ open cvc5
 
 namespace Panther.Nct.Smt
 
+/-- An open cvc5 solver session over a parsed SMT-LIB template, ready for incremental
+assumption-driven sampling. -/
 structure Session where
   tm : TermManager
   solver : Solver
@@ -19,6 +21,9 @@ def defaultOptions (seed : Nat) : List (String × String) :=
    ("produce-unsat-assumptions", "true"),
    ("seed", toString seed), ("sat-random-seed", toString seed)]
 
+/-- Feeds every command in `template` to the solver, failing on the first command whose printed
+output is a cvc5 `(error ...)` — a duplicate declaration or malformed assertion, for example —
+since `Command.invoke` reports such failures on its output string rather than by throwing. -/
 private def parseAll
     (parser : InputParser) (solver : Solver) (sm : SymbolManager) (template : String) :
     IO Unit := do
@@ -32,6 +37,8 @@ private def parseAll
         throw <| IO.userError s!"template command failed: {out}\ntemplate:\n{template}"
     | none => break
 
+/-- Parses `template` into a fresh cvc5 solver session with reproducible-by-`seed` sampling
+options, throwing if any template command fails to elaborate. -/
 def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO Session := do
   let (solver, sm, parser) ← Env.runIO do
     let solver ← Solver.new tm
@@ -50,24 +57,36 @@ def Session.create (tm : TermManager) (template : String) (seed : Nat := 0) : IO
     pure symbols
   return { tm, solver, sm, symbols }
 
+/-- Looks up a symbol the template declared, by its printed name. -/
 def Session.sym! (s : Session) (name : String) : IO Term :=
   match s.symbols[name]? with
   | some t => pure t
   | none =>
     throw <| IO.userError s!"unknown SMT symbol `{name}`; known: {s.symbols.toList.map (·.1)}"
 
+/-- Opens a new solver assertion scope. -/
 def Session.push (s : Session) : IO Unit := Env.runIO (s.solver.push 1)
+/-- Closes the most recently opened solver assertion scope. -/
 def Session.pop (s : Session) : IO Unit := Env.runIO (s.solver.pop 1)
+/-- Asserts a formula unconditionally into the current scope. -/
 def Session.assert (s : Session) (t : Term) : IO Unit := Env.runIO (s.solver.assertFormula t)
+/-- Checks satisfiability of the current assertions together with the given assumption
+literals. -/
 def Session.checkSatAssuming (s : Session) (as : Array Term) : IO Result :=
   Env.runIO (s.solver.checkSatAssuming as)
+/-- Returns the subset of the last `checkSatAssuming` call's assumptions that make up the
+unsat core. -/
 def Session.unsatAssumptions (s : Session) : IO (Array Term) :=
   Env.runIO s.solver.getUnsatAssumptions
-def Session.mkEq (s : Session) (a b : Term) : IO Term := Env.runIO (a.eqTerm b)
-def Session.mkImp (s : Session) (a b : Term) : IO Term := Env.runIO (a.impTerm b)
+/-- Builds the equality term `a = b`. -/
+def Session.mkEq (_s : Session) (a b : Term) : IO Term := Env.runIO (a.eqTerm b)
+/-- Builds the implication term `a → b`. -/
+def Session.mkImp (_s : Session) (a b : Term) : IO Term := Env.runIO (a.impTerm b)
+/-- Mints a fresh boolean constant to use as an assumption-literal selector. -/
 def Session.mkSelector (s : Session) (name : String) : IO Term := Env.runIO do
   s.tm.mkConst (← s.tm.getBooleanSort) name
 
+/-- Converts a sampled `Value` into the equivalent cvc5 term. -/
 def Session.mkValue (s : Session) : Value → IO Term
   | .bv w n => Env.runIO (s.tm.mkBitVector w.toUInt32 n.toUInt64)
   | .bool b => Env.runIO (s.tm.mkBoolean b)
@@ -92,6 +111,7 @@ def decodePrinted (s : String) : Option Value :=
     | _ => none
   else none
 
+/-- Decodes a solved term's model value back into a `Value`. -/
 def Session.value (s : Session) (t : Term) : IO Value := do
   let v ← Env.runIO (s.solver.getValue t)
   if v.isBitVectorValue then
