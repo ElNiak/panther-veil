@@ -10,3 +10,4 @@ import Panther.Nct.Serdes
 import Panther.Nct.Elab.GenTester
 import Panther.Protocols.Minip.Spec
 import Panther.Protocols.Minip.Serdes
+import Panther.Protocols.Minip.Shim

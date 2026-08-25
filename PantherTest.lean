@@ -9,3 +9,4 @@ import PantherTest.Trace
 import PantherTest.Enumerate
 import PantherTest.MinipTemplates
 import PantherTest.Serdes
+import PantherTest.Shim
