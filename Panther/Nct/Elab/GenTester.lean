@@ -24,6 +24,8 @@ open Lean Elab Command Term Meta
 
 namespace Panther.Nct.Elab
 
+/-- `#gen_tester [act₁, act₂, …]`, inside a finalized Veil module, emits one
+`Panther.Nct.ActionTemplate` per listed action and the module's `Panther.Nct.NctModule` instance. -/
 syntax (name := genTester) "#gen_tester" "[" ident,* "]" : command
 
 /-- The SMT-visible sort of a Lean type, if it has one: `Bool` or `BitVec k` for a closed `k`. -/
@@ -108,7 +110,8 @@ def prefixTactic (act : Veil.ProcedureSpecification) (theoryName stateName : Nam
 
 /-- Runs the `veil_bmc` prefix on the enabledness goal of `act`, then — as `veil_smt` would —
 lean-smt's preprocessing with the context's propositions as hints, and its query builder. Returns
-lean-smt's commands and every SMT-visible local of the final context. -/
+lean-smt's commands and every SMT-visible local of the final context. Rejects a module whose state
+holds anything the sampler cannot pin: every field of the `State` record must be scalar (AR-7). -/
 def templateFor (mod : Veil.Module) (act : Veil.ProcedureSpecification)
     : TermElabM (List Smt.Translate.Command × Array SymbolInfo) := do
   let goalType ← elabTerm (← mkEnablednessStx mod act) (some (mkSort levelZero))
@@ -131,6 +134,14 @@ def templateFor (mod : Veil.Module) (act : Veil.ProcedureSpecification)
       if d.isImplementationDetail then continue
       if let some sort ← sortOf? d.type then
         visible := visible.push (d.fvarId, d.userName, sort)
+    -- The `State` record's fields are exactly the module's mutable components
+    -- (`Veil/Frontend/DSL/Module/Util/StateTheory.lean:197`); the immutable ones land in `Theory`.
+    for sc in mod.mutableComponents do
+      let some d := (← getLCtx).findFromUserName? (Name.append `st sc.name)
+        | throwError "#gen_tester: state field `{sc.name}` vanished while simplifying `{act.name}`"
+      unless (← sortOf? d.type).isSome do
+        throwError "#gen_tester: state field `{sc.name} : {d.type}` is neither `Bool` nor \
+          `BitVec k`; the SMT-visible state must be scalar (AR-7)"
     -- `veil_smt` under `veil.smt.trust true` runs lean-smt with `embedBool := false`.
     let steps := #[Smt.Preprocess.pushHintsToCtx, Smt.Preprocess.intros,
       Smt.Preprocess.negateGoal, Smt.Preprocess.normalize,
@@ -193,6 +204,7 @@ def matchAlts (alts : Array (TSyntax ``Lean.Parser.Term.matchAltExpr))
 
 /-- One action's emitted `ActionTemplate`, plus what `nctModule` needs to know about it. -/
 structure Emitted where
+  /-- The action the template was emitted for. -/
   act : Veil.ProcedureSpecification
   /-- Parameters after `generating`/`now_ms`, with their sorts. -/
   freeParams : Array (Name × ArgSort)
@@ -222,6 +234,8 @@ def extractInternalMode (mod : Veil.Module) : CommandElabM Unit := do
         (useWeak := false) (intoMonadicActions := true) mod act.info
 
 open Lean.Parser.Term in
+/-- Elaborates `#gen_tester [act₁, …]`: builds one SMT template per listed action, extracts every
+action of the module in internal mode, and emits `M.<act>.template` and `M.nctModule`. -/
 @[command_elab genTester]
 def elabGenTester : CommandElab := fun stx => do
   let `(#gen_tester [$actIds:ident,*]) := stx | throwUnsupportedSyntax
