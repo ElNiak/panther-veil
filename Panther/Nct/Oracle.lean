@@ -6,8 +6,8 @@ import Panther.Nct.Types
 `Oracle.runLabel` collapses the outcomes one label produces under `NctModule.exec` into the single
 verdict the tester runtime acts on. `#gen_tester` extracts every action in *internal* mode
 (`Panther/Nct/Elab/GenTester.lean`, `extractInternalMode`), so a violated `require` — or a body
-`assert` — surfaces as `Veil.ExecutionOutcome.assertionFailure exId st` instead of silently pruning
-the execution, and `NctModule.assertionInfo` resolves `exId` to `"<action>:<line>:<column>"`.
+`assert` — surfaces as `Veil.ExecutionOutcome.assertionFailure exId st` instead of pruning the
+execution, and `NctModule.assertionInfo` resolves `exId` to `"<action>:<line>:<column>"`.
 -/
 
 namespace Panther.Nct.Oracle
