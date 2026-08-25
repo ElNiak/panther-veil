@@ -554,10 +554,16 @@ Four consequences worth knowing:
 - **`runGenExtractCommand` is no longer called.** Nothing the command emits refers to
   `NextAct.extracted`, so running it would be dead build work; internal-mode extraction was measured
   to stand alone (`M.NextAct.extracted` is absent after `#gen_spec`, and the per-action extraction
-  succeeds anyway). Knock-on: `#gen_tester` no longer brings in the module-local
-  `Inhabited (State FieldConcreteType)` — tests build states explicitly (`⟨false⟩`), which only
-  sharpens a constraint already recorded — and the plan's "Executables (C3)" line, which had
-  `#gen_tester` call `runGenExtractCommand`, is superseded.
+  succeeds anyway), and the plan's "Executables (C3)" line, which had `#gen_tester` call
+  `runGenExtractCommand`, is superseded. **Corrected by T2.2 (2026-08-25):** this bullet also
+  claimed a knock-on — that `#gen_tester` no longer brings in a module-local
+  `Inhabited (State FieldConcreteType)` — and that half is wrong. The instance exists either way;
+  it is `scoped` to the module namespace, so `(default : Toy.State Toy.FieldConcreteType)` fails to
+  synthesize at the root and resolves under `open Toy`. Its value is the record's field-wise type
+  default (`= ⟨false⟩` for `Toy`, by `rfl`), *not* `after_init`'s post-state — the two coincide here
+  only because `after_init` sets `x := false`. A test that needs `after_init`'s state must run it;
+  a test that needs merely *a* state may write `⟨false⟩`, which `PantherTest/GenTester.lean` does so
+  that it does not depend on the scoping either way.
 - **`injectedBinders` is passed empty.** Veil derives them from `mod.sortNames`, and `#gen_tester`
   refuses modules with uninterpreted sorts or parameters, so the set is empty by construction.
 
@@ -601,8 +607,82 @@ Four consequences worth knowing:
 - A wrapper that keeps `simp` from closing an always-enabled goal — unnecessary once the polarity
   is `sat trace`'s.
 
-One fact for T2.2: no `Inhabited (State FieldConcreteType)` instance is in scope — `#gen_tester` no
-longer runs the extraction that used to create one, and that one was module-local anyway — so build
-states explicitly (`⟨false⟩`). The companion fact this paragraph used to carry, that `exec` of
-`step` with `v = 2` returns `[]` because a failed external `require` prunes, was superseded by
-ruling R27 above: it now returns `[assertionFailure 0 { x := false }]`.
+Two facts this paragraph used to carry were both wrong and are both corrected above: that no
+`Inhabited (State FieldConcreteType)` instance is in scope (it is, `scoped` to the module
+namespace — see the `runGenExtractCommand` bullet), and that `exec` of `step` with `v = 2` returns
+`[]` because a failed external `require` prunes (ruling R27: it returns
+`[assertionFailure 0 { x := false }]`). Building states explicitly as `⟨false⟩` remains the habit,
+now as a choice rather than a necessity.
+
+## Entry #7 — the M2 gate: `#gen_tester`'s output pinned (T2.2)
+
+`PantherTest/GenTester.lean` holds the three tests M2 gates on, plus one probe that produced a new
+ruling. `#gen_tester [step, noop]` itself lives in `PantherTest/Toy.lean`, inside the module block
+after `#gen_spec`, for the reason entry #6's "Rejected" list already gives.
+
+**Equivalence — the M2 claim, measured.** 300 samples drawn through `Toy.step.template.smt` under
+`Toy.step.template.paramSyms`, and 300 through the hand-written `PantherTest.Toy.stepTemplate`,
+from seed 42. Both distinct-value sets are exactly `[4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15]` — the
+eleven inhabitants of `BitVec 4` satisfying `v > 3 ∧ v ≠ 7` — so they are equal to each other and to
+the reference set; every drawn value is legal, and the same seed reproduces the same list through
+the generated template. The two templates disagree on every symbol name (`st.x`/`v` against
+`Toy_x`/`step_v`) and on the whole shape of the assertion — `(not (not (and …)))` with `#b`-radix
+literals and `(not (= …))`, against a flat `(and …)` with `#x`-radix literals and `distinct`;
+no such difference reaches the value set, which is the point of comparing sets and not text. The
+sampler is driven by the *emitted* `paramSyms`, not by a hand-copied `ArgSpec`, so the test
+exercises the metadata `#gen_tester` produced.
+
+**Rejection — the brief's expectation was inverted.** The T2.2 brief expected an action parameter
+of type `Option Bool` to be refused by `#gen_spec`, on the strength of T0.3's `Nat` measurement, and
+therefore expected `#gen_tester`'s own parameter check to be unreachable that way. Measured: it is
+the other way round. `Option Bool` is *finite*, so the `Veil.Enumeration` and
+`Veil.FinEncodableInjOnly` deriving handlers that reject `Nat` derive for it without complaint and
+`#gen_spec` succeeds silently; the rejection is `#gen_tester`'s alone:
+
+```
+#gen_tester: parameter `o : Option Bool` of `f` is neither `Bool` nor `BitVec k`
+```
+
+T0.3's row stands as written — it measured `Nat`, and `Nat` is infinite. What does not follow from
+it is the general claim that a non-scalar parameter type dies at `#gen_spec`.
+
+**Quantifier rejection needs a load-bearing bound variable.** The first probe wrote
+`require ∀ w : BitVec 4, w = w → v > 3`, and `#gen_tester [q]` *accepted* the module: the `veil_bmc`
+prefix's simp sets discharge a quantifier whose body does not use the bound variable, so nothing
+quantified ever reaches the SMT term and the probe measures nothing. `require ∀ w : BitVec 4,
+v + w ≠ 0` survives, and the guard reaches the intended error:
+
+```
+#gen_tester: template for `q` contains a quantifier; flatten the spec
+```
+
+**Replay ids are stable, their `line:column` is not.** `assertionInfo` renders
+`{procedure}:{line}:{column}` against `PantherTest/Toy.lean`, so any edit to that file's preamble
+moves it. Measured from `PantherTest/Toy.lean` as it now stands, `assertionInfo 0` is
+`some "step:30:2"`, and line 30 is exactly where `step`'s `require` sits — the rendered line is the
+`require`'s own file line, nothing subtler. Entry #6's table reports `step:12:2` for the same id;
+that number came from a scratch probe file, not from `PantherTest/Toy.lean`, whose `require` was at
+line 24 when the table was written. The id `0` and the procedure name `step` are the stable part, so
+the guards in `PantherTest/GenTester.lean` print only those.
+
+### Ruling R28 (2026-08-25) — a body `assert` is an enabledness conjunct
+
+The enabledness formula is `¬ act.ext.wp ⊤ ⊥` with `⊥ = fun _ _ _ => False` standing for
+"an assertion failed", so a body `assert` constrains the emitted template exactly as a `require`
+does. Measured on a module whose action is `require v > 3; assert v ≠ 7`:
+
+```
+(assert (not (not (and (bvugt v #b0011) (not (= v #b0111))))))
+```
+
+`(not (= v #b0111))` is the `assert`, and it sits where `step`'s template carries the trailing
+`(not false)` — that conjunct *is* the failure continuation, in the case where nothing asserts.
+
+Two consequences, both intended. The sampler never draws a label violating the spec's own
+`assert`s: an `assert` is part of "enabled". Replay is unaffected — internal-mode extraction still
+raises each violation separately, and `require` and `assert` carry distinct ids resolving to their
+own source positions (`v = 2` ↦ id 0, the `require`; `v = 7` ↦ id 1, the `assert`; `v = 5` ↦
+`success`). So an `assert` is unreachable from a *sampled* label and reachable from a *replayed*
+one, which is the asymmetry the oracle wants.
+
+Backed by `PantherTest/GenTester.lean` module `ProbeAssert` and its two `#guard_msgs`.

@@ -1,10 +1,16 @@
 import Veil
 import Panther.Nct.Instances
+import Panther.Nct.Elab.GenTester
 
 /-!
 The spike's first `veil module` written to the port convention (plan decision D17): every exported
 action leads with `(generating : Bool) (now_ms : BitVec 64)`, and `stepTemplate` below is the
 hand-written stand-in for what `#gen_tester` will emit for `step`.
+
+`#gen_tester [step, noop]` sits inside the module block, after `#gen_spec`: the module registry
+`Veil.getCurrentModule` reads does not survive `end Toy`, so there is no way to invoke the command
+from the test file that consumes its output (`PantherTest/GenTester.lean`). See the port diary's
+"Rejected" list under entry #6.
 
 One spelling here is forced by the toolchain, not chosen: an action with an empty body must be
 written `{ pure () }`, since Veil's `procedureDefinition` wraps a `doSeq` and a `doSeq` cannot be
@@ -29,6 +35,7 @@ action noop (generating : Bool) (now_ms : BitVec 64) { pure () }
 
 invariant [trivial] True
 #gen_spec
+#gen_tester [step, noop]
 end Toy
 
 namespace PantherTest.Toy
