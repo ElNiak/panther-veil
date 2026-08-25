@@ -686,3 +686,56 @@ own source positions (`v = 2` ↦ id 0, the `require`; `v = 7` ↦ id 1, the `as
 one, which is the asymmetry the oracle wants.
 
 Backed by `PantherTest/GenTester.lean` module `ProbeAssert` and its two `#guard_msgs`.
+
+## Entry #8 — the oracle, the run artifacts, and the enabled set (T3.1–T3.3)
+
+### `tester.log` markers: `>` is generated, `<` is received — and §4.2 still has them backwards
+
+Ivy's shared log parser keys on a line's first character (`$IVY/_shared.py:19`,
+`PROTOCOL_ACTIVITY_PATTERN = re.compile(r"^[<>]\s", re.MULTILINE)`), so the Veil tester writes the
+same two markers and one parser serves both testers. The direction each denotes is `>` for an event
+the tester **generated** and `<` for one it **received**, as ruling R4 fixed and as this plan's own
+task T3.2 text states.
+
+`docs/panther/plan.md` §4.2 contradicts that in two bullets — "**Send:** … → log `< act(args)`" and
+"**Receive replay:** … log `> event(args)`" — both of which are the reverse. Row R-10 of the review
+table records the direction as "aligned", but §4.2 was never edited to match. `Direction.marker` in
+`Panther/Nct/Trace.lean` follows R4, and `PantherTest/Trace.lean` pins the rendered log
+(`log > step(v=5) | < ack(id=1)`) so the reversal cannot creep back in through the implementation.
+§4.2's prose remains to be corrected.
+
+### `Toy.step`'s enabled set has eleven members, not twelve (ruling R19, measured)
+
+`require v > 3 ∧ v ≠ 7` over `BitVec 4` translates to `bvugt`, leaving {4, 5, 6, 8–15} — eleven of
+sixteen. Task T3.3's brief asserts `enabled.length = 12`; the measurement is 11. The guard does not
+write the set out a third time (`PantherTest/Sampler.lean` has `allowed`, `PantherTest/GenTester.lean`
+has `legalValues`, already tied together by a `#guard`); it asserts the enumerated values *are*
+`(List.range 16).filter allowed`.
+
+The cross-check itself: 100 labels drawn from `Toy.step.template` (seed 42) through
+`Sampler.sample`, each rebuilt into a `Toy.Label` by `nctModule.mkLabel "step" true 0`, drew 11
+distinct values and every one of them was in the enumerated set. Sampling and enumeration — the
+translated SMT guard on one side, Veil's internal-mode extraction on the other — agree on `Toy`.
+Membership is decided by `BEq Toy.Label`, which resolves through core's `instBEqOfDecidableEq`:
+`#gen_spec` derives `DecidableEq` for `Label` but not `BEq`.
+
+### Three Lean v4.28 facts the artifact writer needed
+
+* **There is no `Lean.ToJson UInt32`.** `Verdict.exitCode` is a `UInt32` because it is a process
+  exit code, so `trace.json`'s `exit_code` is emitted as `toJson v.exitCode.toNat`.
+  `#check (inferInstance : ToJson UInt32)` fails with "failed to synthesize instance".
+* **`IO.FS.createTempDir : IO System.FilePath` exists**, so the artifact round-trip test bakes in no
+  path at all: it creates a directory, writes the three files, reads them back, and calls
+  `IO.FS.removeDirAll`. Nothing lands inside the repository and nothing is machine-specific.
+* **A `\` line continuation is not accepted inside a string interpolation's `{…}`** —
+  `unexpected token '\'; expected term`. Hoist the expression into a `let` and interpolate the name.
+
+### `final_state` is an explicit field, not a derivation
+
+`RunLog.finalState` is a `Json` field that every `logAt` advances to the newest event's post-state.
+Deriving it from `log.events.back?` instead would have been equivalent *only* while a run ends on an
+event; a run that ends between events (a timeout, a malformed datagram) has a final state and no
+final event. The field keeps that case expressible, and a caller that logs its last event still
+needs to do nothing.
+
+Backed by `Panther/Nct/{Oracle,Trace,Enumerate}.lean` and `PantherTest/{Oracle,Trace,Enumerate}.lean`.
