@@ -17,7 +17,9 @@ to sample under one negation — goes through the `veil_bmc` tactic prefix (ever
 propositions as hints, exactly the steps `veil_smt` performs before it calls the solver. The query
 lean-smt builds asserts the hints and the negated goal, i.e. the enabledness formula. lean-smt only
 declares symbols the formula mentions, so the symbols the sampler must pin (pre-state fields,
-`generating`, `now_ms`, parameters) are declared explicitly when the formula leaves them out.
+theory immutables, `generating`, `now_ms`, parameters) are declared explicitly when the formula
+leaves them out. Theory immutables are constant for a whole run, so a session binds them once at
+startup, where the state is re-bound per sample (ruling R32).
 -/
 
 open Lean Elab Command Term Meta
@@ -111,7 +113,8 @@ def prefixTactic (act : Veil.ProcedureSpecification) (theoryName stateName : Nam
 /-- Runs the `veil_bmc` prefix on the enabledness goal of `act`, then — as `veil_smt` would —
 lean-smt's preprocessing with the context's propositions as hints, and its query builder. Returns
 lean-smt's commands and every SMT-visible local of the final context. Rejects a module whose state
-holds anything the sampler cannot pin: every field of the `State` record must be scalar (AR-7). -/
+or theory holds anything the sampler cannot pin: every field of the `State` and `Theory` records
+must be scalar (AR-7). -/
 def templateFor (mod : Veil.Module) (act : Veil.ProcedureSpecification)
     : TermElabM (List Smt.Translate.Command × Array SymbolInfo) := do
   let goalType ← elabTerm (← mkEnablednessStx mod act) (some (mkSort levelZero))
@@ -142,6 +145,15 @@ def templateFor (mod : Veil.Module) (act : Veil.ProcedureSpecification)
       unless (← sortOf? d.type).isSome do
         throwError "#gen_tester: state field `{sc.name} : {d.type}` is neither `Bool` nor \
           `BitVec k`; the SMT-visible state must be scalar (AR-7)"
+    -- The `Theory` record's fields are the module's immutable components; the runtime binds them
+    -- once per session, so they must be pinnable on the same terms as the state (ruling R32).
+    for sc in mod.immutableComponents do
+      let some d := (← getLCtx).findFromUserName? (Name.append `th sc.name)
+        | throwError "#gen_tester: theory field `{sc.name}` vanished while simplifying \
+          `{act.name}`"
+      unless (← sortOf? d.type).isSome do
+        throwError "#gen_tester: theory field `{sc.name} : {d.type}` is neither `Bool` nor \
+          `BitVec k`; the SMT-visible theory must be scalar (AR-7)"
     -- `veil_smt` under `veil.smt.trust true` runs lean-smt with `embedBool := false`.
     let steps := #[Smt.Preprocess.pushHintsToCtx, Smt.Preprocess.intros,
       Smt.Preprocess.negateGoal, Smt.Preprocess.normalize,
@@ -178,7 +190,7 @@ partial def hasQuantifier : Smt.Term → Bool
 
 /-- Rejects a lean-smt command the sampler cannot work with: uninterpreted sorts (lean-smt's
 fallback for untranslatable types), function symbols, quantifiers, and declared symbols that are
-neither pre-state fields nor parameters (the sampler could not pin them). -/
+none of a pre-state field, a theory immutable or a parameter (the sampler could not pin them). -/
 def checkCommand (act : Name) (tracked : Array String) : Smt.Translate.Command → CommandElabM Unit
   | .declareSort nm _ | .defineSort nm _ _ =>
     throwError "#gen_tester: template for `{act}` declares the uninterpreted sort `{nm}`"
@@ -187,7 +199,7 @@ def checkCommand (act : Name) (tracked : Array String) : Smt.Translate.Command �
   | .declare nm _ => do
     unless tracked.contains nm do
       throwError "#gen_tester: template for `{act}` declares `{nm}`, which is neither a state \
-        field nor a parameter of the action"
+        field, a theory immutable, nor a parameter of the action"
   | .assert tm => do
     if hasQuantifier tm then
       throwError "#gen_tester: template for `{act}` contains a quantifier; flatten the spec"
@@ -256,6 +268,7 @@ def elabGenTester : CommandElab := fun stx => do
   extractInternalMode mod
   let mut emitted : Array Emitted := #[]
   let mut stateFields : Array (Veil.StateComponent × SymbolInfo) := #[]
+  let mut theoryFields : Array (Veil.StateComponent × SymbolInfo) := #[]
   for act in listed do
     let (sorts, cmds, syms) ← liftTermElabM do
       let sorts ← parameterSorts act
@@ -271,9 +284,14 @@ def elabGenTester : CommandElab := fun stx => do
       | some s => pure s
       | none => throwError "#gen_tester: parameter `{n}` vanished while simplifying `{act.name}`"
     let fields := mod.signature.filterMap fun sc => (find (Name.append `st sc.name)).map (sc, ·)
-    -- Every action destructs the same `st`, so the first action's fields serve `nctModule`.
-    if emitted.isEmpty then stateFields := fields
-    let tracked := fields.map (·.2) ++ #[generating, now] ++ params
+    let thFields := mod.immutableComponents.filterMap fun sc =>
+      (find (Name.append `th sc.name)).map (sc, ·)
+    -- Every action destructs the same `st` and `th`, so the first action's fields serve
+    -- `nctModule`.
+    if emitted.isEmpty then
+      stateFields := fields
+      theoryFields := thFields
+    let tracked := fields.map (·.2) ++ thFields.map (·.2) ++ #[generating, now] ++ params
     let declared := cmds.filterMap fun | .declare nm _ => some nm | _ => none
     let missing := tracked.filter (fun s => !declared.contains s.smt)
     let extra ← liftTermElabM <| missing.toList.mapM fun s =>
@@ -283,12 +301,15 @@ def elabGenTester : CommandElab := fun stx => do
     let smt := Smt.Translate.Command.cmdsAsQuery cmds
     let stateStx ← fields.mapM fun (sc, s) => do
       `(($(quote s.smt), $(quote sc.name.toString), $(← quoteSort s.sort)))
+    let theoryStx ← thFields.mapM fun (sc, s) => do
+      `(($(quote s.smt), $(quote sc.name.toString), $(← quoteSort s.sort)))
     let paramStx ← params.mapM fun s => do
       `({ name := $(quote s.smt), sort := $(← quoteSort s.sort) : Panther.Nct.ArgSpec })
     elabCommand (← `(def $(mkIdent (act.name ++ `template)) : Panther.Nct.ActionTemplate := {
         $(mkIdent `action):ident := $(quote act.name.toString)
         smt := $(quote smt)
         stateSyms := #[$stateStx,*]
+        theorySyms := #[$theoryStx,*]
         paramSyms := #[$paramStx,*]
         generatingSym := $(quote generating.smt)
         nowSym := $(quote now.smt) }))
@@ -328,6 +349,13 @@ def elabGenTester : CommandElab := fun stx => do
       | .enum _ => throwError "#gen_tester: enum-typed state fields are not supported"
     `(matchAltExpr| | $(quote sc.name.toString) => some $value)
   readFieldAlts := readFieldAlts.push (← `(matchAltExpr| | _ => none))
+  let mut readTheoryAlts ← theoryFields.mapM fun (sc, s) => do
+    let value ← match s.sort with
+      | .bv w => `(Panther.Nct.Value.bv $(quote w) (BitVec.toNat (th).$(mkIdent sc.name)))
+      | .bool => `(Panther.Nct.Value.bool (th).$(mkIdent sc.name))
+      | .enum _ => throwError "#gen_tester: enum-typed theory fields are not supported"
+    `(matchAltExpr| | $(quote sc.name.toString) => some $value)
+  readTheoryAlts := readTheoryAlts.push (← `(matchAltExpr| | _ => none))
   let sources := Veil.extractAssertionSources (← Veil.globalEnv.get).assertions (← getFileMap)
   let mut assertionAlts ← sources.toList.filter (·.2.moduleName == mod.name)
     |>.toArray.qsort (·.1 < ·.1) |>.mapM fun (id, info) =>
@@ -343,6 +371,7 @@ def elabGenTester : CommandElab := fun stx => do
       labelName := fun l => match l with $(matchAlts labelNameAlts):matchAlt*
       labelArgs := fun l => match l with $(matchAlts labelArgsAlts):matchAlt*
       readField := fun st f => match f with $(matchAlts readFieldAlts):matchAlt*
+      readTheoryField := fun th f => match f with $(matchAlts readTheoryAlts):matchAlt*
       assertionInfo := fun id => match id with $(matchAlts assertionAlts):matchAlt*
       stateJson := Lean.toJson }))
 

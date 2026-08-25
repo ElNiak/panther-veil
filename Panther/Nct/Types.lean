@@ -28,8 +28,13 @@ structure ActionTemplate where
   action : String
   /-- SMT-LIB2 text: `set-logic`, declarations, assertions; no `check-sat`. -/
   smt : String
-  /-- (SMT symbol, state field name, sort) for every pre-state field the template mentions. -/
+  /-- (SMT symbol, state field name, sort) for every pre-state field of the module, whether or not
+  the assertion mentions it; `smt` declares them all, so all of them are bindable (ruling R24). -/
   stateSyms : Array (String × String × ArgSort)
+  /-- (SMT symbol, theory field name, sort) for every immutable of the module, on the same
+  all-fields terms as `stateSyms`. The theory is constant for a whole run, so a session binds these
+  once at startup rather than re-binding them per sample (ruling R32). -/
+  theorySyms : Array (String × String × ArgSort) := #[]
   /-- Free parameters in declaration order (after `generating`/`now_ms`). -/
   paramSyms : Array ArgSpec
   generatingSym : String
@@ -45,6 +50,7 @@ structure NctModule (ρ σ κ : Type) where
   labelName : κ → String
   labelArgs : κ → String
   readField : σ → String → Option Value
+  readTheoryField : ρ → String → Option Value
   assertionInfo : Int → Option String
   stateJson : σ → Lean.Json
 

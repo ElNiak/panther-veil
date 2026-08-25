@@ -118,6 +118,14 @@ info: (set-logic ALL)
 #guard_msgs in
 #eval IO.println (summarize Toy.noop.template)
 
+-- `Toy` declares no `immutable individual`, so its `Theory` record is empty and the theory slot
+-- ruling R32 added is vacuous here: nothing to track, nothing for a session to bind once.
+/-- info: step #[]; noop #[]; read none -/
+#guard_msgs in
+#eval IO.println s!"step {repr Toy.step.template.theorySyms}; \
+  noop {repr Toy.noop.template.theorySyms}; \
+  read {repr (Toy.nctModule.readTheoryField {} "x")}"
+
 /-!
 ### Equivalence with the hand-written template
 -/
