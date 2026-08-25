@@ -13,7 +13,7 @@ spike's conclusions stay traceable to the evidence that produced them.
 | 3 | An Ivy action with an empty body, `action noop {}` | **Must be written `{ pure () }`.** Veil's `procedureDefinition` is `procedureKind ident (explicitBinders)? "{" doSeq "}"`, and a `doSeq` cannot be empty, so a literal `{ }` does not parse: `unexpected token '}'; expected '{' or spec`. `{ pure () }` is the in-tree idiom for a no-op procedure. | `PantherTest/Toy.lean` action `noop`; `Veil/Frontend/DSL/Module/Syntax.lean:252`; `VeilTest/Regression/FalseInvariant.lean:23-25` |
 | 4 | D17's leading `(generating : Bool) (now_ms : bv[64])` on an action whose body reads neither | **Legal, but structurally unused-variable-warning bait** — two warnings per action, since those parameters are consumed by the tester runtime and not by the body. Convention: suppress the linter rather than invent a use. `set_option linter.unusedVariables false in` immediately before the action is the tight form and is verified to elaborate ahead of a `veil module` action; a single file-wide `set_option linter.unusedVariables false` is acceptable in test modules. Rejected alternative: making the parameters used (e.g. `require generating → …`), which desyncs the module's precondition from the emitted template, whose assertion is unconditional. | `PantherTest/Toy.lean` (file-wide form); measured both ways — without either form, `#gen_spec` on a two-action module reports `unused variable generating` and `unused variable now_ms`; with the scoped form, no diagnostic at all |
 | 5 | Ivy's generator has no per-query accounting, and `gen::solve` folds `unknown` into success (`if (res != z3::unsat) break;`) | **Session-level `SessionStats`** (ruling R21). Every `Session.checkSatAssuming` is timed with `IO.monoMsNow` and tallied into `queries`/`sat`/`unsat`/`unknown`/`totalQueryMs`/`maxQueryMs`, read back with `Session.getStats`. `Sampler.sample` keeps returning `none` on `unknown` (plan §4.3) — the counter is what makes "the solver gave up" distinguishable from "the action is disabled", and `unknown` is *counted*, never silently retried. `Session.create` takes an optional trailing `queryTimeoutMs`, which sets cvc5's `tlimit-per` (milliseconds) when non-zero. | `Panther/Nct/Smt/Session.lean` (`SessionStats`, `Session.checkSatAssuming`, `Session.getStats`, `Session.create`); `PantherTest/Sampler.lean` `runWithStats` + its `#guard_msgs`; prose below |
-| 6 | Ivy's per-action generator template — the enabledness formula `gen::solve` asserts once and then samples against | **`#gen_tester` emits it through Veil's own discharge pipeline** (M2 template route, plan D16): the `veil_bmc` tactic prefix on `∀ th st params, ¬ (¬ act.ext.wp ⊤ ⊥ th st)` — `sat trace`'s polarity, so lean-smt's query asserts the enabledness — then lean-smt's `Preprocess.applySteps` with the context's propositions as hints (what `veil_smt` does) and `Query.generateQuery`, printed with `Command.cmdsAsQuery`. Three measured departures from a verbatim `elabVeilBmc`: the action's `ext.wp` joins the first simp set; the private nonempty-inference step is dropped; `veil_destruct only [Theory, State]`. lean-smt declares only what the formula mentions, so unmentioned state fields / `generating` / `now_ms` / parameters get explicit `declare-const`s; its normaliser re-binds mentioned `Bool` locals as `Prop`s under fresh names, undone through `Result.map`. Symbol names: state field `f` ↦ `st.f`, parameters ↦ their own names. Must run inside the module block, after `#gen_spec`. Full detail below. | `Panther/Nct/Elab/GenTester.lean`; `Veil/Frontend/DSL/Tactic.lean:1328` (`elabVeilBmc`), `:872-882` (`mkVeilSmtTactic`: hints = `getPropsInContext`, `embedBool := !trust`), `:140`/`:458` (`veil_destruct only`), `:1157` (`elabVeilIntros`); `Veil/Frontend/DSL/Action/Extract.lean:299` (`runGenExtractCommand`), `:398` (`extractAllOutcomes`); `Veil/Frontend/DSL/Infra/EnvExtensions.lean:70`; `.lake/packages/smt/Smt/Tactic/Smt.lean:146-200`; `Smt/Preprocess/Basic.lean:15-40`; `Smt/Preprocess/Normalize.lean:16`; `Smt/Translate/Query.lean:135-146`, `:250`; `Smt/Translate/Commands.lean:17`, `:76` |
+| 6 | Ivy's per-action generator template — the enabledness formula `gen::solve` asserts once and then samples against | **`#gen_tester` emits it through Veil's own discharge pipeline** (M2 template route, plan D16): the `veil_bmc` tactic prefix on `∀ th st params, ¬ (¬ act.ext.wp ⊤ ⊥ th st)` — `sat trace`'s polarity, so lean-smt's query asserts the enabledness — then lean-smt's `Preprocess.applySteps` with the context's propositions as hints (what `veil_smt` does) and `Query.generateQuery`, printed with `Command.cmdsAsQuery`. Three measured departures from a verbatim `elabVeilBmc`: the action's `ext.wp` joins the first simp set; the private nonempty-inference step is dropped; `veil_destruct only [Theory, State]`. lean-smt declares only what the formula mentions, so unmentioned state fields / `generating` / `now_ms` / parameters get explicit `declare-const`s; its normaliser re-binds mentioned `Bool` locals as `Prop`s under fresh names, undone through `Result.map`. Symbol names: state field `f` ↦ `st.f`, parameters ↦ their own names. Must run inside the module block, after `#gen_spec`. The companion `nctModule.exec` runs a label through an **internal-mode** extraction of its action (ruling R27), where a failed `require` raises `assertionFailure exId` instead of pruning the path. Full detail below. | `Panther/Nct/Elab/GenTester.lean`; `Veil/Frontend/DSL/Tactic.lean:1328` (`elabVeilBmc`), `:872-882` (`mkVeilSmtTactic`: hints = `getPropsInContext`, `embedBool := !trust`), `:140`/`:458` (`veil_destruct only`), `:1157` (`elabVeilIntros`); `Veil/Frontend/DSL/Action/Extract.lean:231` (`specializeAndExtractSingle`), `:250-255` (`specializeAndExtractInternalMode`), `:339-344` (`require_VeilM`), `:377-381` (`getExecutionOutcome`), `:398` (`extractAllOutcomes`); `Veil/Frontend/DSL/Action/Semantics/WP.lean:31-39` (`require`/`ensure` per mode); `Veil/Frontend/DSL/Infra/EnvExtensions.lean:70`; `.lake/packages/smt/Smt/Tactic/Smt.lean:146-200`; `Smt/Preprocess/Basic.lean:15-40`; `Smt/Preprocess/Normalize.lean:16`; `Smt/Translate/Query.lean:135-146`, `:250`; `Smt/Translate/Commands.lean:17`, `:76` |
 
 ## Two independent constraints
 
@@ -385,11 +385,9 @@ term translator of our own exists. All line numbers are at the upstream pin.
   against the hypothesis type's head constant, hence `resolveGlobalConstNoOverload` on `State` and
   `Theory` first; `elabVeilIntros` `:1157` is `unhygienic intros`, which is why binder names survive;
   `mkVeilSmtTactic` `:872-882` — hints are `getPropsInContext` (`:333`), and `embedBool := !trust`.
-- `Veil.Extract.runGenExtractCommand` (`Veil/Frontend/DSL/Action/Extract.lean:299`) when
-  `M.NextAct.extracted` is absent; it yields `NextAct.extracted : (ρ σ : Type) →
-  [IsSubStateOf (State FieldConcreteType) σ] → [IsSubReaderOf Theory ρ] → Label →
-  VeilMultiExecM Std.Format ℤ ρ σ Unit` plus `Inhabited (State FieldConcreteType)` (module-local);
-  `Veil.Extract.extractAllOutcomes` (`:398`) is `exec`.
+- `Veil.Extract.specializeAndExtractSingle` (`Veil/Frontend/DSL/Action/Extract.lean:231`), run per
+  action in internal mode; `Veil.Extract.extractAllOutcomes` (`:398`) runs the result. See
+  "`exec` — internal-mode extraction" below; `runGenExtractCommand` (`:299`) is *not* called.
 - `Veil.extractAssertionSources` (`Veil/Frontend/DSL/Module/AssertionInfo.lean:20`) with
   `(← getFileMap)`, as `Module/Elaborators.lean:921` calls it; `AssertionId = ℤ`.
 - lean-smt, fork `v4.28.0-for-veil-experimental`: the model is `Smt.smt`
@@ -513,6 +511,80 @@ reads `(not (not (and …)))`. The solver does not care; T2.2 compares value set
 (assert (not (not (and generating (and st.x (and (not (= k #b00000000)) (not false)))))))
 ```
 
+### `exec` — internal-mode extraction (ruling R27)
+
+`nctModule.exec` does not go through `NextAct.extracted`. Veil assembles that from the `act.ext`
+(external-mode) actions, and in external mode `VeilM.require` *is* `assume`
+(`Veil/Frontend/DSL/Action/Semantics/WP.lean:31-34`): a violated `require` prunes the execution, so
+`exec` returned `[]` — indistinguishable from "the action was disabled", and naming no assertion.
+The oracle (T3.1, plan §4.1) needs the opposite: a failed `require` on a *replayed* label is the
+IUT's violation and must carry an assertion id; on a *sampled* label it is a sampler bug.
+
+`#gen_tester` therefore extracts every action of the module a second time, in **internal** mode —
+`Veil.Extract.specializeAndExtractSingle … (intoMonadicActions := true) mod act.info`
+(`Extract.lean:231`), the call shape `specializeAndExtractInternalMode` (`:250-255`) uses for
+procedures — producing `M.<act>.extracted : (ρ σ : Type) →
+[IsSubStateOf (State FieldConcreteType) σ] → [IsSubReaderOf Theory ρ] → <params> →
+VeilMultiExecM Std.Format ℤ ρ σ Unit`. In internal mode `require` extracts as `VeilExecM.assert`
+(`ConstrainedExtractResult.require_VeilM`, `:339-344`), and the `ExId` it throws is what
+`getExecutionOutcome` (`:377-381`) turns into `Veil.ExecutionOutcome.assertionFailure e st`. `exec`
+is then a `match` over *all* `Label` constructors, each arm applying that action's extraction to the
+label's arguments under `extractAllOutcomes` — all actions, not only those listed in
+`#gen_tester [ … ]`, because the runtime replays labels of unlisted actions too.
+
+Measured on the toy module with `#gen_tester [step]`, so `noop` is deliberately unlisted:
+
+| call | before (`a188d99`) | after R27 |
+|---|---|---|
+| `exec (Label.step true 0 2)`, violating `require v > 3 ∧ v ≠ 7` | `[]` | `[assertionFailure 0 { x := false }]`, and `assertionInfo 0 = some "step:12:2"` — the `require`'s own line |
+| `exec (Label.step true 0 5)` | `[success { x := true }]` | `[success { x := true }]` |
+| `exec (Label.noop true 0)` | `[success { x := false }]` | `[success { x := false }]` |
+
+Four consequences worth knowing:
+
+- **`ensure` inverts.** `VeilM.ensure` is `assert` externally and `assume` internally
+  (`WP.lean:36-39`), the exact mirror of `require`. Under internal-mode extraction a violated
+  `ensure` therefore *prunes* instead of raising `assertionFailure`. Neither `PantherTest/Toy.lean`
+  nor the Minip module the plan sketches (§4 queue/clock/loops rows: `require` only) contains an
+  `ensure`, so this is moot today; it is on record because the first `ensure` written into a ported
+  module would silently lose its assertion id.
+- **Cost.** Veil declines to do this upstream — "actions are not usually called in the internal
+  mode, and extracting them would double the time spent in extraction" (the note above
+  `specializeAndExtractInternalMode`). The tester pays that cost, and pays it for every action.
+- **`runGenExtractCommand` is no longer called.** Nothing the command emits refers to
+  `NextAct.extracted`, so running it would be dead build work; internal-mode extraction was measured
+  to stand alone (`M.NextAct.extracted` is absent after `#gen_spec`, and the per-action extraction
+  succeeds anyway). Knock-on: `#gen_tester` no longer brings in the module-local
+  `Inhabited (State FieldConcreteType)` — tests build states explicitly (`⟨false⟩`), which only
+  sharpens a constraint already recorded — and the plan's "Executables (C3)" line, which had
+  `#gen_tester` call `runGenExtractCommand`, is superseded.
+- **`injectedBinders` is passed empty.** Veil derives them from `mod.sortNames`, and `#gen_tester`
+  refuses modules with uninterpreted sorts or parameters, so the set is empty by construction.
+
+### Ratified departures from the plan (R24, R25, R26)
+
+- **R24 — `stateSyms` lists every state field, not only those the template mentions.** The plan
+  (§4.2, decision DA-9) has the sampler pin "only fields the template references"; the command
+  declares and lists *all* recognized state fields, and ruling R24 ratifies that. The uniform
+  pinning costs one `declare-const` and one equality per field per query; the Gate-1 state-scaling
+  probe (T7.1) prices it, and the decision is revisited if it scales badly.
+- **R25 — `Extract.Module.assembleEnumerableTransitionSystem` is deliberately not called**, though
+  the plan's "Executables (C3)" line lists it. Its `tr` enumerates `Enumeration.allValues` of a
+  `Label` whose cardinality is 2^64 and up under the D17 convention (see #0b), and only
+  `#model_check` consumes it. The tester never does.
+- **R26 — a non-scalar state field is rejected, not silently dropped.** `stateSyms` and `readField`
+  are built from the destructed `st.<field>` locals that have an `ArgSort`, so a relation or
+  function field simply did not appear and the emitted `nctModule` claimed a state it could neither
+  pin nor read. Every field of the `State` record — that is, every *mutable* component
+  (`Veil/Frontend/DSL/Module/Util/StateTheory.lean:197`; immutable components become `Theory` fields
+  and stay covered by the existing untracked-symbol rejection) — must be `Bool` or `BitVec k`.
+  Measured on a module carrying `relation r : BitVec 2 -> Bool`:
+
+```
+#gen_tester: state field `r : BitVec 2 →
+  Bool` is neither `Bool` nor `BitVec k`; the SMT-visible state must be scalar (AR-7)
+```
+
 ### Rejected
 
 - The brief's string search for `forall`/`exists`/`∀` — replaced by a structural walk over
@@ -529,7 +601,8 @@ reads `(not (not (and …)))`. The solver does not care; T2.2 compares value set
 - A wrapper that keeps `simp` from closing an always-enabled goal — unnecessary once the polarity
   is `sat trace`'s.
 
-Two facts for T2.2: `exec` of `step` with `v = 2` returns `[]` — an external `require` that fails
-*prunes* the path rather than raising an `assertionFailure` — and the `Inhabited
-(State FieldConcreteType)` instance extraction creates is not visible after `end M`; build states
-explicitly (`⟨false⟩`).
+One fact for T2.2: no `Inhabited (State FieldConcreteType)` instance is in scope — `#gen_tester` no
+longer runs the extraction that used to create one, and that one was module-local anyway — so build
+states explicitly (`⟨false⟩`). The companion fact this paragraph used to carry, that `exec` of
+`step` with `v = 2` returns `[]` because a failed external `require` prunes, was superseded by
+ruling R27 above: it now returns `[assertionFailure 0 { x := false }]`.

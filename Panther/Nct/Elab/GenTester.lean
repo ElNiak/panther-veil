@@ -72,8 +72,8 @@ def wpIdent (act : Veil.ProcedureSpecification) : Ident :=
 open Lean.Parser.Term in
 /-- `∀ th st params, ¬ (¬ act.ext.wp ⊤ ⊥ th st)`: the enabledness `¬ act.ext.wp ⊤ ⊥ th st` under
 one more negation, as `sat trace` states the formula it wants a model of. The goal ranges over the
-abstract field representation that Veil's own SMT goals range over; the executable
-`NextAct.extracted` uses the concrete one. -/
+abstract field representation that Veil's own SMT goals range over; the executable extractions
+`exec` runs use the concrete one. -/
 def mkEnablednessStx (mod : Veil.Module) (act : Veil.ProcedureSpecification) : TermElabM Term := do
   let params ← act.params.mapM fun p => `(bracketedBinder| ($(mkIdent p.name) : $(p.type)))
   let args := act.params.map (mkIdent ·.name)
@@ -197,6 +197,30 @@ structure Emitted where
   /-- Parameters after `generating`/`now_ms`, with their sorts. -/
   freeParams : Array (Name × ArgSort)
 
+/-- Extracts every action of the module in *internal* mode, as `M.<act>.extracted`, skipping the
+ones already in the environment.
+
+Veil extracts actions only through `act.ext`, where a `require` is an assumption on the caller: a
+violated one prunes the execution, so `exec` would return `[]` and name no assertion. Internal mode
+extracts `require` as `VeilExecM.assert` (`ConstrainedExtractResult.require_VeilM`,
+`Veil/Frontend/DSL/Action/Extract.lean:339-344`), so a violation becomes
+`Veil.ExecutionOutcome.assertionFailure exId st` (`getExecutionOutcome`, `:377-381`) — the outcome
+the oracle reads, with `exId` resolved through `nctModule.assertionInfo`. Veil declines to extract
+the actions in this mode upstream because doing so doubles extraction time (the note above
+`specializeAndExtractInternalMode`, `:249`); the tester pays it, and pays it for *every* action,
+because the runtime replays labels of actions no template was asked for.
+
+`injectedBinders` is empty: those binders only assume instances for the module's sorts, and
+`#gen_tester` refuses modules that have any. The remaining arguments mirror the `#extract!`
+`Veil.Extract.runGenExtractCommand` emits, except that `intoMonadicActions` is `true`, so each
+extraction is a `VeilMultiExecM` value `Veil.Extract.extractAllOutcomes` can run. -/
+def extractInternalMode (mod : Veil.Module) : CommandElabM Unit := do
+  for act in mod.actions do
+    unless (← getEnv).contains (mod.name ++ Veil.toExtractedName act.name) do
+      Veil.Extract.specializeAndExtractSingle (injectedBinders := #[])
+        (extraDsimpsForSpecialize := #[]) (κ := mkIdent ``Std.Format)
+        (useWeak := false) (intoMonadicActions := true) mod act.info
+
 open Lean.Parser.Term in
 @[command_elab genTester]
 def elabGenTester : CommandElab := fun stx => do
@@ -215,9 +239,7 @@ def elabGenTester : CommandElab := fun stx => do
   for id in actIds.getElems, i in [0:actIds.getElems.size] do
     if (actIds.getElems.extract 0 i).any (·.getId == id.getId) then
       throwErrorAt id "#gen_tester: `{id.getId}` is listed twice"
-  let nextAct := Veil.toExtractedName Veil.assembledNextActName
-  unless (← getEnv).contains (mod.name ++ nextAct) do
-    Veil.Extract.runGenExtractCommand mod
+  extractInternalMode mod
   let mut emitted : Array Emitted := #[]
   let mut stateFields : Array (Veil.StateComponent × SymbolInfo) := #[]
   for act in listed do
@@ -260,6 +282,11 @@ def elabGenTester : CommandElab := fun stx => do
   let theoryT ← mod.theoryStx
   let stateT ← `($(Veil.stateIdent) $(Veil.fieldConcreteDispatcher))
   let templates := emitted.map fun e => mkIdent (e.act.name ++ `template)
+  let execAlts ← mod.actions.mapM fun act => do
+    let binders := act.params.map (mkIdent ·.name)
+    let extracted := mkIdent (Veil.toExtractedName act.name)
+    `(matchAltExpr| | $(mkIdent (Veil.labelTypeName ++ act.name)) $binders* =>
+        Veil.Extract.extractAllOutcomes ($extracted $theoryT $stateT $binders*) th st)
   let mut mkLabelAlts ← emitted.mapM fun e => do
     let ctor := mkIdent (Veil.labelTypeName ++ e.act.name)
     let pats ← e.freeParams.mapM fun (n, s) => match s with
@@ -296,8 +323,7 @@ def elabGenTester : CommandElab := fun stx => do
   let nctModule := mkIdent `nctModule
   elabCommand (← `(def $nctModule : Panther.Nct.NctModule $theoryT $stateT $(Veil.labelType) := {
       templates := #[$templates,*]
-      exec := fun l th st =>
-        Veil.Extract.extractAllOutcomes ($(mkIdent nextAct) $theoryT $stateT l) th st
+      exec := fun l th st => match l with $(matchAlts execAlts):matchAlt*
       mkLabel := fun name generating now_ms vals =>
         match name, vals with $(matchAlts mkLabelAlts):matchAlt*
       labelName := fun l => match l with $(matchAlts labelNameAlts):matchAlt*
