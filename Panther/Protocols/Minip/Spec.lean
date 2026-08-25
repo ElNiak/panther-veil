@@ -147,15 +147,11 @@ invariant [queue_tags] queued_data_present → (queued_tag = 0x01 ∨ queued_tag
 -- `ping_packet_event` and the client's `app_send_event` leg. `frame_pong_handle` is replay-only
 -- (the server sends pongs, the tester never generates one) and `finalize` has nothing to sample.
 --
--- Only two of the four are listed. `#gen_tester` REJECTS the other two, verbatim:
---   #gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a
---     state field nor a parameter of the action
---   #gen_tester: template for `client_send_event` declares `th.request_len`, which is neither a
---     state field nor a parameter of the action
--- Both actions guard on theory immutables (`client_ep`/`server_ep`/`request_len`), so their
--- enabledness formula names `th.<f>`, and `Panther/Nct/Elab/GenTester.lean` tracks only the
--- `st.`-prefixed mutables. This is a gap in `#gen_tester`, not in the spec: the list is NOT
--- reduced to make the spec pass. See `docs/panther/port-diary.md` entry #19; awaiting a ruling.
-#gen_tester [frame_ping_handle, frame_timestamp_handle]
+-- `ping_packet_event` and `client_send_event` guard on the theory immutables
+-- `client_ep`/`server_ep`/`request_len`, so their enabledness formula names `th.<f>`. Ruling R32
+-- (2026-08-25) makes those legitimate template symbols: `#gen_tester` tracks them in
+-- `ActionTemplate.theorySyms`, and the runtime binds them once per session from the `Theory`
+-- instance instead of re-binding them per sample. See `docs/panther/port-diary.md` entry #19.
+#gen_tester [frame_ping_handle, frame_timestamp_handle, ping_packet_event, client_send_event]
 
 end Minip

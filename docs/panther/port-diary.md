@@ -24,7 +24,7 @@ spike's conclusions stay traceable to the evidence that produced them.
 | 16 | An assignment whose right-hand side is a bare numeric literal — Ivy's `ping_pos := 0` (`ping_application.ivy:12-14`, whose `after init` initialises `ping_pos` and `ping_packet_finished` and **nothing else**) | **Must be ascribed: `queued_tag := (0 : BitVec 8)`.** Attribution corrected 2026-08-25: this row previously cited `ping_packet_end := 0` as the second literal assignment at those lines. Ivy never initialises `ping_packet_end` — its only assignment is `ping_packet_end := end` (`ping_application.ivy:34`), so at Ivy's `init` the field holds whatever `stream_pos`'s default is. The Veil port initialises it explicitly (`ping_packet_end := (0 : BitVec 16)`), which is a *deliberate* strengthening — `client_send_event`'s `require ping_length = ping_packet_end` reads it before any write — not a transcription of an Ivy line. Without the ascription the module fails to elaborate with `Error in action initializer: mvar(s) exist in the elaborated expression. Consider adding more type annotations.` (and the same per action): the RHS is elaborated without the field's type as the expected type, so `OfNat`'s width metavariable is never solved. Literals in comparison or argument position need nothing — `queued_tag = 0x01` in the invariant and `current_time < 3000` in `frame_pong_handle` both take their type from the other side. | `Panther/Protocols/Minip/Spec.lean` `after_init` and the frame handlers; error text measured on the unascribed version |
 | 17 | A `BitVec`-valued **state field** in a module carrying a `sat`/`unsat trace` query | **Blocks the trace query (M4a gate blocker, T4.1).** `veil_bmc` (`Veil/Frontend/DSL/Tactic.lean:1334`), the tactic the trace discharger elaborates, calls bare `veil_destruct`, which destructs *every* structure-typed hypothesis. `BitVec` is a structure, so each field is shredded into `BitVec.mk (Fin.mk val isLt)` and the `isLt` proof becomes a context hypothesis that appears inside the goal; lean-smt's `Preprocess.embedding` (Nat→Int, via `Int.toNat_of_nonneg`) then cannot build its congruence proof and the query dies with `Application type mismatch: … implies_congr_ctx (Eq.refl (f ≥ 0)) …, but is expected to have type f ≥ 0 → ?q₁ = ?q₂`. `BitVec` action *parameters* are unaffected, and so is `#gen_spec` (both measured under `lake build`); `#check_invariants` looked unaffected too, but only under `lake env lean`, so treat it as unverified — see the methodological note in the prose entry. See the prose entry below for the reproducer, the candidate fix, and what is still unverified. | `Panther/Protocols/Minip/Spec.lean:141`; minimal reproducer `individual q : BitVec 4` + one action + `sat trace [t] { bump }`; `Veil/Frontend/DSL/Tactic.lean:328,473,486,551,1307,1334` |
 | 18 | An `invariant` that **mentions** a `BitVec`-valued state field, in a module carrying `#check_invariants` | **Blocks every inductiveness VC** with `incorrect number of universe levels instPowNat`; the initialization VC and every `doesNotThrow` VC still pass. On `Minip` all six actions fail identically — including `finalize`, whose body is `pure ()`, which places the defect in VC *construction* rather than in any action body. This is a **second, independent** upstream `BitVec` defect alongside #17: #17 blocks `sat`/`unsat trace` through `veil_bmc`'s `veil_destruct`, this one blocks `#check_invariants`, and neither is fixed by the other's candidate fix. Consequence: `queue_tags` cannot be machine-checked, so it is **hand-checked inductive** (see the prose entry). Corrects #17's "`#check_invariants` looked unaffected", which was measured under `lean env lean` and is superseded. | `lean_run_code` probes `ProbeBoolOnly` / `ProbeBoolBv` / `ProbeA` / `ProbeB` (minimization below); `#check_invariants` on `Panther/Protocols/Minip/Spec.lean` (6/6 inductiveness VCs 💥, init ✅) |
-| 19 | An action whose enabledness mentions a **theory immutable** — `require src = client_ep` (`ping_packet_event`), `require end_ ≤ request_len` (`client_send_event`) | **`#gen_tester` REJECTS the action.** The enabledness formula names the immutable as `th.<f>`, and `elabGenTester` builds its `tracked` set from ``mod.signature.filterMap (find (Name.append `st sc.name))`` — only `st.`-prefixed *mutables* ever enter it — so `checkCommand`'s `.declare` arm throws. Verbatim: ``#gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a state field nor a parameter of the action`` and the same for ``client_send_event`` / ``th.request_len``. Not a spec defect and not a sampler limitation: `th.client_ep` is an ordinary `BitVec 48` constant the runtime could pin straight from the `Theory` instance, exactly as it pins `st.<f>`. Closing it needs a theory slot on `ActionTemplate` (`Panther/Nct/Types.lean`) plus the `th.<f>` lookup and tracking in `GenTester.lean` — both outside T4.2's file scope, so the minip `#gen_tester` list carries only the two theory-free actions pending a ruling. | `Panther/Protocols/Minip/Spec.lean:146-159` (the omission recorded in-line); `Panther/Nct/Elab/GenTester.lean` `elabGenTester` (`tracked`), `checkCommand`; `Panther/Nct/Types.lean` `ActionTemplate` (no theory field) |
+| 19 | An action whose enabledness mentions a **theory immutable** — `require src = client_ep` (`ping_packet_event`), `require end_ ≤ request_len` (`client_send_event`) | **Supported since ruling R32 (2026-08-25); `#gen_tester` REJECTED the action before it.** The enabledness formula names the immutable as `th.<f>`, and `elabGenTester` used to build its `tracked` set from ``mod.signature.filterMap (find (Name.append `st sc.name))`` — only `st.`-prefixed *mutables* ever entered it — so ``checkCommand``'s `.declare` arm threw: ``#gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a state field nor a parameter of the action``, and the same for ``client_send_event`` / ``th.request_len``. R32 rules a theory immutable a legitimate template symbol: `ActionTemplate.theorySyms` carries `(SMT symbol, field, sort)` for every immutable of the module on the same all-fields terms as `stateSyms` (R24), `NctModule.readTheoryField` reads one back off the `Theory` instance, and `elabGenTester` tracks `th.<f>` exactly as it tracks `st.<f>`. The **binding cadence differs and that is the whole content of the ruling**: the theory is constant for a run, so a session binds it once at startup, where the state is re-bound whenever the runtime moves on. Non-scalar theory fields are still rejected, by a guard mirroring R26's: ``theory field `f : T` is neither `Bool` nor `BitVec k`; the SMT-visible theory must be scalar (AR-7)``. All four minip exported actions now carry a template. | `Panther/Nct/Types.lean` (`theorySyms`, `readTheoryField`); `Panther/Nct/Elab/GenTester.lean` `templateFor` (the scalar guard), `elabGenTester` (`thFields`, `tracked`, `readTheoryAlts`); `Panther/Protocols/Minip/Spec.lean` (`#gen_tester` over all four actions); `PantherTest/MinipTemplates.lean` (`bindTheory`, the packet and send sampling guards) |
 | 20 | Ivy's `now_millis_last_bp`, a host-computed elapsed time, ported as `current_time := now_ms - last_bp_ms` | **Supported, but the subtraction is `BitVec 64` arithmetic and therefore wraps.** Ivy's timer is monotonic by construction; the Veil port takes `now_ms` as a parameter, so nothing in the spec forces it to be. If the runtime ever feeds a `now_ms` below `last_bp_ms` — a wall-clock regression, an NTP step, or a per-connection clock — `current_time` becomes a value near `2^64`, and `frame_pong_handle`'s `require current_time < 3000` reads that as a spec violation the IUT did not commit. **Runtime obligation (T5.2/T5.3): `now_ms` must be a monotonic count of milliseconds since tester start, never a wall-clock read.** | `Panther/Protocols/Minip/Spec.lean` `frame_ping_handle`, `frame_pong_handle`; `BitVec.sub` is wrapping (`Fin` subtraction mod `2^64`) |
 
 ## Two independent constraints
@@ -946,11 +946,11 @@ the executable exchange — so this blocks no milestone. It is recorded because 
 route by which the minip port could have been machine-verified, and because it converts the port's
 one invariant into a hand-maintained obligation.
 
-## Entry #19 — `#gen_tester` rejects any action guarded on a theory immutable (T4.2, M4b blocker)
+## Entry #19 — theory immutables in `#gen_tester` templates (T4.2; rejected, then ruling R32)
 
-The minip Ivy export list is four actions. `#gen_tester [frame_ping_handle,
-frame_timestamp_handle, ping_packet_event, client_send_event]` emits templates for the first two and
-rejects the last two, verbatim:
+The minip Ivy export list is four actions. As first measured, `#gen_tester [frame_ping_handle,
+frame_timestamp_handle, ping_packet_event, client_send_event]` emitted templates for the first two
+and rejected the last two, verbatim:
 
 ```
 #gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a state
@@ -960,10 +960,13 @@ rejects the last two, verbatim:
 ```
 
 Measured one action at a time, so both errors are the *first* rejection each action produces rather
-than an artifact of ordering; the two-action list `[frame_ping_handle, frame_timestamp_handle]`
-elaborates clean.
+than an artifact of ordering.
 
-### Mechanism
+**Ruling R32 (2026-08-25) closed this, and it is now closed in the tree: all four actions carry a
+template.** The rest of this entry records the mechanism, why the ruling went the way it did, and
+what the fix does and does not cover.
+
+### Mechanism of the original rejection
 
 `ping_packet_event` guards on `require src = client_ep` / `require dst = server_ep`;
 `client_send_event` on those plus `require end_ ≤ request_len`. `client_ep`, `server_ep` and
@@ -971,48 +974,89 @@ elaborates clean.
 (`Veil/Frontend/DSL/Module/Util/StateTheory.lean:197`), and after `veil_destruct only [Theory,
 State]` they appear in the goal as `th.client_ep`, `th.server_ep`, `th.request_len`.
 
-`templateFor` collects them happily — they are SMT-visible scalars and land in `visible`. The
-rejection is one level up, in `elabGenTester`:
+`templateFor` collected them happily — they are SMT-visible scalars and land in `visible`. The
+rejection was one level up, in `elabGenTester`:
 
 ```lean
 let fields := mod.signature.filterMap fun sc => (find (Name.append `st sc.name)).map (sc, ·)
 let tracked := fields.map (·.2) ++ #[generating, now] ++ params
 ```
 
-Every candidate is looked up under an `st.` prefix, so an immutable can never match, and
-`checkCommand`'s `.declare` arm throws on the first `th.<f>` it meets.
+Every candidate was looked up under an `st.` prefix, so an immutable could never match, and
+`checkCommand`'s `.declare` arm threw on the first `th.<f>` it met.
 
-### Why this is a `#gen_tester` gap and not a spec defect
+### Ruling R32 (2026-08-25) — a theory immutable is a legitimate template symbol
 
-`th.client_ep` is a `BitVec 48` constant and `th.request_len` a `BitVec 16` — exactly the shape the
-sampler already pins for `st.<f>`, and their values are known to the runtime, which holds the
-`Theory` instance it passes to `Oracle.runLabel`. There is no solver-side difficulty: the fix is a
-theory slot on `ActionTemplate` (`Panther/Nct/Types.lean`, which today has `stateSyms` and
-`paramSyms` and no theory counterpart) plus the matching `th.<f>` lookup, tracking and quotation in
-`GenTester.lean`. Both files were outside T4.2's scope, so nothing was changed.
+`th.client_ep` is a `BitVec 48` constant and `th.request_len` a `BitVec 16` — exactly the shape
+the sampler already pins for `st.<f>`, and their values are known to the runtime, which holds the
+`Theory` instance it passes to `Oracle.runLabel`. There was never a solver-side difficulty. The
+alternative — redefining the M4b gate around the two theory-free actions — was rejected:
+guarding a generated event on an immutable endpoint is the normal shape for a protocol tester, so
+the QUIC and BGP ports would hit the same wall immediately, and a tester that can generate neither
+a packet nor a send is most of a minip client tester missing.
 
-**The spec was not touched to work around this.** `require src = client_ep` is a faithful port of
-`ivy_ping_client_behavior.ivy:51-56`; deleting it, or demoting the immutables to state fields, would
-buy a green build by weakening reviewed semantics. The `#gen_tester` list in `Spec.lean` carries the
-two theory-free actions and records both rejection strings in-line.
+What landed:
 
-### What this costs M4b, and what survives
+* `ActionTemplate.theorySyms : Array (String × String × ArgSort)` — `(SMT symbol,
+  theory field name, sort)`, populated for **every** immutable of the module, mentioned by the
+  assertion or not, on the same all-fields terms `stateSyms` already used. This is not cosmetic
+  consistency with R24: `theorySyms` is derived from the destructed locals, so it lists all four
+  immutables on every template; a consumer iterating it and calling `Session.sym!` would throw on
+  any symbol the template did not declare. Declaring the unmentioned ones is what makes the array
+  usable at all. (`frame_ping_handle` mentions none of the four, and its template declares all
+  four.)
+* `NctModule.readTheoryField : ρ → String → Option Value` — the `Theory`
+  counterpart of `readField`, emitted as a match over `mod.immutableComponents`, so a binder reads
+  values back through the emitted metadata rather than a hand-copied table.
+* `elabGenTester` tracks `th.<f>` exactly as it tracks `st.<f>`, so `checkCommand` accepts it and
+  the injected `declare-const`s cover it.
 
-The R30 replacement gate — the executable 3-step exchange — was specified to end by *sampling*
-`ping_packet_event`'s template, which is precisely what cannot be emitted. The rest is unaffected,
-because `#gen_tester` still emits `nctModule` and `nctModule.exec` covers **all six** actions
-(`execAlts` iterates `mod.actions`, and `extractInternalMode` extracts every action regardless of
-the list). Measured under the two-action invocation, from the explicit post-`after_init` state with
-`client_ep = 0x0a0000014deb`, `server_ep = 0x0a000002115f`, `ping_word = 0x70696e67`:
+**Binding cadence is the content of the ruling.** Theory is constant for a whole run, so the
+runtime binds `theorySyms` **once** when the session is opened. State is re-bound whenever the
+runtime moves on, and both are asserted at the solver's base scope, outside the push/pop
+`Sampler.sample` does per proposal. `PantherTest/MinipTemplates.lean`'s `bindTheory` is that
+once-per-session call.
+
+### Still rejected: a non-scalar theory field
+
+`templateFor` now carries a theory guard mirroring the R26 state guard, and with the same wording,
+so the two remain greppable as one policy:
 
 ```
-1 pending true tag 0x01#8 data 0x70696e67#32          -- frame_ping_handle true 5 0x70696e67
-2 ts_present true ts_time 0x0000000000000005#64       -- frame_timestamp_handle true 5 5
-3 dp false tp false                                    -- ping_packet_event true 5 <c> <s> 1 <w> 5
-4 wrong-src outcomes [ping_packet_event:115:4]         -- same label with src = 0
+#gen_tester: theory field `f : T` is neither `Bool` nor `BitVec k`; the SMT-visible theory must be
+  scalar (AR-7)
 ```
 
-Step 4 is the negative control: replacing `src` with `0` turns the success into an
-`assertionFailure` resolving to `Spec.lean:115`, which is `require src = client_ep`. So the
-theory-immutable guard is live and checkable *on replay*; only *generation* is blocked. That chain
-is the non-vacuity evidence R30 asked for, and it needs no template at all.
+Genuinely unknown symbols are still rejected too; `checkCommand`'s message now reads "which is
+neither a state field, a theory immutable, nor a parameter of the action".
+
+### What the fix bought M4b — measured
+
+Four templates, each with four `theorySyms`. `ping_packet_event` takes five free parameters
+(`src`, `dst`, `tag`, `data`, `ts_time`), which is also the first real exercise of the `paramSyms`
+ordering path — every template sampled before this one had exactly one parameter.
+
+```
+packet-from-init-disabled true; packet-forced true; packet-executes ok
+send-in-range true; send-executes ok
+```
+
+From the explicit post-`after_init` state with `client_ep = 0x0a0000014deb`,
+`server_ep = 0x0a000002115f`, `ping_word = 0x70696e67`, `request_len = 4`:
+
+* `ping_packet_event` sampled from `initState` is disabled (`none`) — both queue flags are
+  false.
+* sampled from `st2`, after the ping and the timestamp are queued, 20/20 draws are the single
+  forced tuple `src = client_ep`, `dst = server_ep`, `tag = 1`, `data = 0x70696e67`,
+  `ts_time = 5`: the queue contents force three parameters and the two theory endpoints force the
+  other two.
+* that sampled tuple, handed back to `nctModule.mkLabel` and replayed against the spec from `st2`,
+  returns `.ok` — the sampler and the oracle agree on the same label.
+* `client_send_event` sampled from `initState` draws `end_` inside its window
+  `ping_length (0) < end_ ≤ request_len (4)` on 20/20 draws, with both endpoints forced; the
+  claim pinned is membership, since which of `{1,2,3,4}` cvc5 returns is a function of the seed and
+  of its model construction, not of the spec.
+
+The executable 3-step exchange R30 asked for is unchanged and still passes, negative control
+included — replacing `src` with `0` still resolves to `Spec.lean`'s `require src = client_ep`.
+It no longer stands in for the sampling assertion, which is now made directly.
