@@ -7,3 +7,4 @@ import PantherTest.GenTester
 import PantherTest.Oracle
 import PantherTest.Trace
 import PantherTest.Enumerate
+import PantherTest.MinipTemplates
