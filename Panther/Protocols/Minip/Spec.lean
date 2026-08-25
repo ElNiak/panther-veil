@@ -1,5 +1,6 @@
 import Veil
 import Panther.Nct.Instances
+import Panther.Nct.Elab.GenTester
 
 /-!
 The Veil port of the minip client-tester specification, from the Ivy sources under
@@ -141,5 +142,20 @@ invariant [queue_tags] queued_data_present → (queued_tag = 0x01 ∨ queued_tag
 -- Upstream Veil's `sat trace` tactic (`veil_bmc`) cannot destruct `BitVec` state fields — see
 -- `docs/panther/port-diary.md` entry #17 for the mechanism. The vacuity evidence moves to T4.2's
 -- executable 3-step exchange test instead.
+
+-- The Ivy export list is four actions, 1:1: `frame.ping.handle`, `frame.timestamp.handle`,
+-- `ping_packet_event` and the client's `app_send_event` leg. `frame_pong_handle` is replay-only
+-- (the server sends pongs, the tester never generates one) and `finalize` has nothing to sample.
+--
+-- Only two of the four are listed. `#gen_tester` REJECTS the other two, verbatim:
+--   #gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a
+--     state field nor a parameter of the action
+--   #gen_tester: template for `client_send_event` declares `th.request_len`, which is neither a
+--     state field nor a parameter of the action
+-- Both actions guard on theory immutables (`client_ep`/`server_ep`/`request_len`), so their
+-- enabledness formula names `th.<f>`, and `Panther/Nct/Elab/GenTester.lean` tracks only the
+-- `st.`-prefixed mutables. This is a gap in `#gen_tester`, not in the spec: the list is NOT
+-- reduced to make the spec pass. See `docs/panther/port-diary.md` entry #19; awaiting a ruling.
+#gen_tester [frame_ping_handle, frame_timestamp_handle]
 
 end Minip
