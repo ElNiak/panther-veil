@@ -7,3 +7,4 @@ import Panther.Nct.Oracle
 import Panther.Nct.Trace
 import Panther.Nct.Enumerate
 import Panther.Nct.Elab.GenTester
+import Panther.Protocols.Minip.Spec
