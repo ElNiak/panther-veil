@@ -16,13 +16,16 @@ spike's conclusions stay traceable to the evidence that produced them.
 | 6 | Ivy's per-action generator template — the enabledness formula `gen::solve` asserts once and then samples against | **`#gen_tester` emits it through Veil's own discharge pipeline** (M2 template route, plan D16): the `veil_bmc` tactic prefix on `∀ th st params, ¬ (¬ act.ext.wp ⊤ ⊥ th st)` — `sat trace`'s polarity, so lean-smt's query asserts the enabledness — then lean-smt's `Preprocess.applySteps` with the context's propositions as hints (what `veil_smt` does) and `Query.generateQuery`, printed with `Command.cmdsAsQuery`. Three measured departures from a verbatim `elabVeilBmc`: the action's `ext.wp` joins the first simp set; the private nonempty-inference step is dropped; `veil_destruct only [Theory, State]`. lean-smt declares only what the formula mentions, so unmentioned state fields / `generating` / `now_ms` / parameters get explicit `declare-const`s; its normaliser re-binds mentioned `Bool` locals as `Prop`s under fresh names, undone through `Result.map`. Symbol names: state field `f` ↦ `st.f`, parameters ↦ their own names. Must run inside the module block, after `#gen_spec`. The companion `nctModule.exec` runs a label through an **internal-mode** extraction of its action (ruling R27), where a failed `require` raises `assertionFailure exId` instead of pruning the path. Full detail below. | `Panther/Nct/Elab/GenTester.lean`; `Veil/Frontend/DSL/Tactic.lean:1328` (`elabVeilBmc`), `:872-882` (`mkVeilSmtTactic`: hints = `getPropsInContext`, `embedBool := !trust`), `:140`/`:458` (`veil_destruct only`), `:1157` (`elabVeilIntros`); `Veil/Frontend/DSL/Action/Extract.lean:231` (`specializeAndExtractSingle`), `:250-255` (`specializeAndExtractInternalMode`), `:339-344` (`require_VeilM`), `:377-381` (`getExecutionOutcome`), `:398` (`extractAllOutcomes`); `Veil/Frontend/DSL/Action/Semantics/WP.lean:31-39` (`require`/`ensure` per mode); `Veil/Frontend/DSL/Infra/EnvExtensions.lean:70`; `.lake/packages/smt/Smt/Tactic/Smt.lean:146-200`; `Smt/Preprocess/Basic.lean:15-40`; `Smt/Preprocess/Normalize.lean:16`; `Smt/Translate/Query.lean:135-146`, `:250`; `Smt/Translate/Commands.lean:17`, `:76` |
 | 9 | The two-frame send queue: `function queued_frames : frame.arr` + `function num_queued_frames : frame.idx` (`ping_frame.ivy:41-42`), appended by `enqueue_frame` (`ping_frame.ivy:132-135`), consumed by `require num_queued_frames = 2; require pkt.payload = queued_frames` (`ping_packet.ivy:31-33`) | **Ported as two fixed scalar slots**, no array and no array quantifier: `queued_data_present` / `queued_tag` / `queued_data` hold the ping-or-pong frame, `queued_ts_present` / `queued_ts_time` hold the timestamp frame. `ping_packet_event` requires both slots present, matches its `tag` / `data` / `ts_time` parameters against them, and clears both. Faithful because Ivy's queue holds exactly those two frames whenever a packet goes out (`num_queued_frames = 2`), and it avoids the measured array-quantifier generation cost. The frame tag byte (ping `0x01`, pong `0x02`, timestamp `0x03` — `ping_frame.ivy:13,21,29`) is explicit only in the first slot; the timestamp slot's `0x03` is implicit in `queued_ts_*`. The plan called this diary #1. | `Panther/Protocols/Minip/Spec.lean` state block and `ping_packet_event` |
 | 10 | Ivy sort widths: `ip.endpoint = struct {protocol, addr : bv[32], port : bv[16], interface}` (`ivy/include/1.7/ip.ivy:14-27`), `type milliseconds` uninterpreted (`ping_types.ivy:110`), `instance stream_pos : unbounded_sequence` with `interpret byte -> bv[8]` and `instance stream_data : array(stream_pos,byte)` (`ping_byte_stream.ivy:11-21`), payload pinned to four bytes by `require f.data.end = 4` (`ping_frame.ivy:74`) | **Every sort becomes a fixed-width `BitVec`**, since unbounded sorts have no legal spelling (entry #0): endpoints `BitVec 48` = `addr ‖ port`, dropping `protocol` and `interface` because the client behavior only ever compares endpoints for equality; `milliseconds` `BitVec 64`; `stream_pos` `BitVec 16` (`ping_length`, `ping_packet_end`, `request_len`); the four-byte payload `BitVec 32`, which is also why `require f.data.end = 4` has no counterpart — it is structural in the port; frame tag `BitVec 8`. The plan called this diary #2. | `Panther/Protocols/Minip/Spec.lean` state block |
-| 11 | `time_api.c_timer.now_millis` and `.now_millis_last_bp` (`ping_frame.ivy:69,96-97,116-119`) — host timer reads | **The leading `now_ms : BitVec 64` parameter (D17) plus a `last_bp_ms` state field.** `current_time := now_ms - last_bp_ms; last_bp_ms := now_ms` reproduces `now_millis_last_bp` breakpoint-relatively; `estimated_latency := now_ms - time` reproduces `now_millis - f.time`. Ivy's `f.time := time_api.c_timer.now_millis` under `_generating` is a *write into the frame being generated*, which has no Veil counterpart (parameters are immutable); it becomes `require time = now_ms`, so the sampler picks the value and the `require` pins it — same enabled set, and the emitted tester template carries the constraint. The plan called this diary #3. | `Panther/Protocols/Minip/Spec.lean` `frame_ping_handle`, `frame_pong_handle`, `frame_timestamp_handle` |
-| 12 | Three `while` loops: the newline scan in `client_send_event` (`ivy_ping_client_behavior.ivy:69-73`), the byte copy in `after app_send_event` (`ping_application.ivy:24-32`), and the packet/frame dispatch in `ping_endpoint.behavior` (`ping_endpoint.ivy:49-62`) | **All three removed.** The first two segment a byte stream; with the payload a single `BitVec 32` word there is nothing to scan or copy, so `client_send_event` keeps only its `require`s and the two writes it ends with. The third is the tester's own receive dispatch, which the Veil port delegates to the runtime — each frame arrives as its own action call — leaving `finalize` a no-op (`{ pure () }`, entry #3). Consequence to keep in view: `require val ~= 0 -> data.value(idx) = val` (`ping_application.ivy:30`), the interval-consistency check inside loop 2, is *not* modelled; it has no meaning for a single constant word. The plan called this diary #4. | `Panther/Protocols/Minip/Spec.lean` `client_send_event`, `finalize` |
+| 11 | `time_api.c_timer.now_millis` and `.now_millis_last_bp` (`ping_frame.ivy:69,94,116-119`) — host timer reads | **The leading `now_ms : BitVec 64` parameter (D17) plus a `last_bp_ms` state field.** `current_time := now_ms - last_bp_ms; last_bp_ms := now_ms` reproduces `now_millis_last_bp` breakpoint-relatively; `estimated_latency := now_ms - time` reproduces `now_millis - f.time`. Ivy's `f.time := time_api.c_timer.now_millis` under `_generating` is a *write into the frame being generated*, which has no Veil counterpart (parameters are immutable); it becomes `require time = now_ms`, so the sampler picks the value and the `require` pins it — same enabled set, and the emitted tester template carries the constraint. The plan called this diary #3. | `Panther/Protocols/Minip/Spec.lean` `frame_ping_handle`, `frame_pong_handle`, `frame_timestamp_handle` |
+| 12 | Three `while` loops: the newline scan in `client_send_event` (`ivy_ping_client_behavior.ivy:67-72`), the byte copy in `after app_send_event` (`ping_application.ivy:26-33`), and the packet/frame dispatch in `ping_endpoint.behavior` (`ping_endpoint.ivy:49-62`) | **All three removed.** The first two segment a byte stream; with the payload a single `BitVec 32` word there is nothing to scan or copy, so `client_send_event` keeps only its `require`s and the two writes it ends with. The third is the tester's own receive dispatch, which the Veil port delegates to the runtime — each frame arrives as its own action call — leaving `finalize` a no-op (`{ pure () }`, entry #3). Consequence to keep in view: `require val ~= 0 -> data.value(idx) = val` (`ping_application.ivy:30`), the interval-consistency check inside loop 2, is *not* modelled; it has no meaning for a single constant word. The plan called this diary #4. **Related, and the only unported monitor on a ported action: `ping_shim_client.ivy:6` (`after ping_packet_event`) carries no `require` at all — under `_generating` it serialises the packet and calls `net.send`. It is pure I/O, so it moves to the runtime shim (T4.4 / T5.x), not to the spec; no enabledness is lost by omitting it.** | `Panther/Protocols/Minip/Spec.lean` `client_send_event`, `finalize`; `ping_shim_client.ivy:6-14` (read: no `require`, `net.send` under `_generating`) |
 | 13 | `tls_api.id` (`minip_locale.ivy:12-14`) and the four id↔endpoint helpers `tls_id_to_src` / `tls_id_to_dst` / `dst_tls_id` / `src_tls_id` (`ivy_ping_client_behavior.ivy:22-40`) | **Dropped.** MiniP runs unencrypted (`minip_locale.ivy:9-11`); `tls_api.id` is only a connection tag distinguishing the two endpoints, and the port distinguishes them directly by the `client_ep` / `server_ep` immutables, so all four helpers collapse to identity maps carrying no state. The plan called this diary #5. | `Panther/Protocols/Minip/Spec.lean` theory block |
 | 14 | `var http_request : stream_data` with `instance http_request_file : binary_input_file(stream_data,cid)` read in `after init` (`ivy_ping_client_behavior.ivy:43-49`), bounding `client_send_event` via `end <= http_request.end` | **Dropped; no file I/O at spec level.** The only property of the file the behavior uses is its length, so the immutable `request_len : BitVec 16` replaces `http_request.end` and `require end_ ≤ request_len` replaces the bound. The payload likewise becomes the immutable `ping_word`, assigned to `ping_data` in `after_init`, replacing `ping_data.resize`/`set` (`ping_application.ivy:21-31`). The plan called this diary #6. | `Panther/Protocols/Minip/Spec.lean` `after_init`, `client_send_event` |
 | 15 | `set_option … in` immediately before a registry-mutating Veil command (an `action`, or `#gen_spec`) | **Silently detaches the command from the module — this corrects entry #4.** Measured: on a two-action module whose second action carries `set_option linter.unusedVariables false in`, the trace query fails with `action 'scoped_act' not found. Available: #[plain]`; with the scoped form on the *only* action, `#gen_spec` warns `you have not defined any actions for this specification; did you forget?`. The same mechanism hits commands: `set_option veil.smt.timeout 20 in #gen_spec` (which the T4.1 brief prescribed) leaves the following `sat trace` reporting `The specification of module Minip has not been finalized. Please call #gen_spec first!`. Entry #4's "with the scoped form, no diagnostic at all" was no diagnostic *because there was no action* — a false pass. Convention: file-wide `set_option`, as `PantherTest/Toy.lean` already does; any module written to the scoped form is silently missing actions and must be re-checked. | `lake env lean` probes (two-action module; single-action module); `Panther/Protocols/Minip/Spec.lean` (file-wide form, bare `#gen_spec`) |
-| 16 | An assignment whose right-hand side is a bare numeric literal — Ivy's `ping_pos := 0` / `ping_packet_end := 0` (`ping_application.ivy:12-14`) | **Must be ascribed: `queued_tag := (0 : BitVec 8)`.** Without the ascription the module fails to elaborate with `Error in action initializer: mvar(s) exist in the elaborated expression. Consider adding more type annotations.` (and the same per action): the RHS is elaborated without the field's type as the expected type, so `OfNat`'s width metavariable is never solved. Literals in comparison or argument position need nothing — `queued_tag = 0x01` in the invariant and `current_time < 3000` in `frame_pong_handle` both take their type from the other side. | `Panther/Protocols/Minip/Spec.lean` `after_init` and the frame handlers; error text measured on the unascribed version |
+| 16 | An assignment whose right-hand side is a bare numeric literal — Ivy's `ping_pos := 0` (`ping_application.ivy:12-14`, whose `after init` initialises `ping_pos` and `ping_packet_finished` and **nothing else**) | **Must be ascribed: `queued_tag := (0 : BitVec 8)`.** Attribution corrected 2026-08-25: this row previously cited `ping_packet_end := 0` as the second literal assignment at those lines. Ivy never initialises `ping_packet_end` — its only assignment is `ping_packet_end := end` (`ping_application.ivy:34`), so at Ivy's `init` the field holds whatever `stream_pos`'s default is. The Veil port initialises it explicitly (`ping_packet_end := (0 : BitVec 16)`), which is a *deliberate* strengthening — `client_send_event`'s `require ping_length = ping_packet_end` reads it before any write — not a transcription of an Ivy line. Without the ascription the module fails to elaborate with `Error in action initializer: mvar(s) exist in the elaborated expression. Consider adding more type annotations.` (and the same per action): the RHS is elaborated without the field's type as the expected type, so `OfNat`'s width metavariable is never solved. Literals in comparison or argument position need nothing — `queued_tag = 0x01` in the invariant and `current_time < 3000` in `frame_pong_handle` both take their type from the other side. | `Panther/Protocols/Minip/Spec.lean` `after_init` and the frame handlers; error text measured on the unascribed version |
 | 17 | A `BitVec`-valued **state field** in a module carrying a `sat`/`unsat trace` query | **Blocks the trace query (M4a gate blocker, T4.1).** `veil_bmc` (`Veil/Frontend/DSL/Tactic.lean:1334`), the tactic the trace discharger elaborates, calls bare `veil_destruct`, which destructs *every* structure-typed hypothesis. `BitVec` is a structure, so each field is shredded into `BitVec.mk (Fin.mk val isLt)` and the `isLt` proof becomes a context hypothesis that appears inside the goal; lean-smt's `Preprocess.embedding` (Nat→Int, via `Int.toNat_of_nonneg`) then cannot build its congruence proof and the query dies with `Application type mismatch: … implies_congr_ctx (Eq.refl (f ≥ 0)) …, but is expected to have type f ≥ 0 → ?q₁ = ?q₂`. `BitVec` action *parameters* are unaffected, and so is `#gen_spec` (both measured under `lake build`); `#check_invariants` looked unaffected too, but only under `lake env lean`, so treat it as unverified — see the methodological note in the prose entry. See the prose entry below for the reproducer, the candidate fix, and what is still unverified. | `Panther/Protocols/Minip/Spec.lean:141`; minimal reproducer `individual q : BitVec 4` + one action + `sat trace [t] { bump }`; `Veil/Frontend/DSL/Tactic.lean:328,473,486,551,1307,1334` |
+| 18 | An `invariant` that **mentions** a `BitVec`-valued state field, in a module carrying `#check_invariants` | **Blocks every inductiveness VC** with `incorrect number of universe levels instPowNat`; the initialization VC and every `doesNotThrow` VC still pass. On `Minip` all six actions fail identically — including `finalize`, whose body is `pure ()`, which places the defect in VC *construction* rather than in any action body. This is a **second, independent** upstream `BitVec` defect alongside #17: #17 blocks `sat`/`unsat trace` through `veil_bmc`'s `veil_destruct`, this one blocks `#check_invariants`, and neither is fixed by the other's candidate fix. Consequence: `queue_tags` cannot be machine-checked, so it is **hand-checked inductive** (see the prose entry). Corrects #17's "`#check_invariants` looked unaffected", which was measured under `lean env lean` and is superseded. | `lean_run_code` probes `ProbeBoolOnly` / `ProbeBoolBv` / `ProbeA` / `ProbeB` (minimization below); `#check_invariants` on `Panther/Protocols/Minip/Spec.lean` (6/6 inductiveness VCs 💥, init ✅) |
+| 19 | An action whose enabledness mentions a **theory immutable** — `require src = client_ep` (`ping_packet_event`), `require end_ ≤ request_len` (`client_send_event`) | **`#gen_tester` REJECTS the action.** The enabledness formula names the immutable as `th.<f>`, and `elabGenTester` builds its `tracked` set from ``mod.signature.filterMap (find (Name.append `st sc.name))`` — only `st.`-prefixed *mutables* ever enter it — so `checkCommand`'s `.declare` arm throws. Verbatim: ``#gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a state field nor a parameter of the action`` and the same for ``client_send_event`` / ``th.request_len``. Not a spec defect and not a sampler limitation: `th.client_ep` is an ordinary `BitVec 48` constant the runtime could pin straight from the `Theory` instance, exactly as it pins `st.<f>`. Closing it needs a theory slot on `ActionTemplate` (`Panther/Nct/Types.lean`) plus the `th.<f>` lookup and tracking in `GenTester.lean` — both outside T4.2's file scope, so the minip `#gen_tester` list carries only the two theory-free actions pending a ruling. | `Panther/Protocols/Minip/Spec.lean:146-159` (the omission recorded in-line); `Panther/Nct/Elab/GenTester.lean` `elabGenTester` (`tracked`), `checkCommand`; `Panther/Nct/Types.lean` `ActionTemplate` (no theory field) |
+| 20 | Ivy's `now_millis_last_bp`, a host-computed elapsed time, ported as `current_time := now_ms - last_bp_ms` | **Supported, but the subtraction is `BitVec 64` arithmetic and therefore wraps.** Ivy's timer is monotonic by construction; the Veil port takes `now_ms` as a parameter, so nothing in the spec forces it to be. If the runtime ever feeds a `now_ms` below `last_bp_ms` — a wall-clock regression, an NTP step, or a per-connection clock — `current_time` becomes a value near `2^64`, and `frame_pong_handle`'s `require current_time < 3000` reads that as a spec violation the IUT did not commit. **Runtime obligation (T5.2/T5.3): `now_ms` must be a monotonic count of milliseconds since tester start, never a wall-clock read.** | `Panther/Protocols/Minip/Spec.lean` `frame_ping_handle`, `frame_pong_handle`; `BitVec.sub` is wrapping (`Fin` subtraction mod `2^64`) |
 
 ## Two independent constraints
 
@@ -844,3 +847,172 @@ vacuity evidence this trace was meant to provide moves to T4.2's executable 3-st
 This entry — the reproducer, mechanism, and candidate fix above — stands as the upstream bug-report
 candidate for the `veil_bmc`/`hypTypesToSkipDestruct` defect, independent of whether the minip port
 ever re-adds a `sat trace`.
+
+## Entry #18 — `#check_invariants` is broken by a `BitVec` field *in the invariant* (T4.2)
+
+Entry #17 left `#check_invariants` explicitly unverified ("looked unaffected too, but only under
+`lake env lean`, so treat it as unverified"). It is verified now, and it is broken — by a mechanism
+independent of #17's.
+
+### Measurement on the real module
+
+`#check_invariants` appended to `Panther/Protocols/Minip/Spec.lean` after `#gen_spec` reports
+`6 verification conditions could not be discharged automatically`:
+
+```
+Initialization must establish the invariant:
+  doesNotThrow ... ✅
+  queue_tags ... ✅
+The following set of actions must preserve the invariant and successfully terminate:
+  frame_timestamp_handle
+    doesNotThrow ... ✅
+    queue_tags ... 💥
+      Exceptions:
+        frame_timestamp_handle_queue_tags_0_WP, frame_timestamp_handle_queue_tags_tr_0_TR
+          incorrect number of universe levels instPowNat
+```
+
+— and identically for `frame_pong_handle`, `frame_ping_handle`, `ping_packet_event`, `finalize` and
+`client_send_event`. Two features of that output are load-bearing:
+
+* The **initialization** VC and every **`doesNotThrow`** VC pass. Only the six *inductiveness* VCs
+  explode, and each names both its `_WP` and its `_tr_0_TR` form.
+* **`finalize` fails too**, and `finalize`'s body is `pure ()`. An action that writes nothing cannot
+  break an invariant, so the exception is thrown while *constructing* the VC, not while discharging
+  a genuine proof obligation. Nothing about the minip actions is implicated.
+
+### Minimization — the trigger is the invariant, not the state field
+
+The obvious guess (from #17) is "a `BitVec` state field poisons the module". That guess is **wrong**,
+and the correction matters for anyone deciding whether their module is affected. Four probes, each a
+complete module with one `Bool` field, one action, and `#check_invariants`:
+
+| Probe | `BitVec` field present | Invariant mentions it | Action writes it | Result |
+|---|---|---|---|---|
+| `ProbeBoolOnly` | no | — | — | ✅ passes |
+| `ProbeBoolBv` | `t : BitVec 8` | no (`p ∨ ¬ p`) | no | ✅ **passes** |
+| `ProbeB` | `t : BitVec 8` | no (`p ∨ ¬ p`) | yes (`t := 0x01`) | ✅ **passes** |
+| `ProbeA` | `t : BitVec 8` | yes (`p → (t = 0x01 ∨ t = 0x02)`) | **no** | 💥 fails |
+| `ProbeBvInv` | `t : BitVec 8` | yes | yes | 💥 fails |
+
+So the trigger is **an invariant that mentions a `BitVec`-valued state field**. Merely declaring one
+is harmless, and so is writing one from an action. `ProbeA` is the sharpest form: the action never
+touches `t`, yet the VC that claims `bump` preserves `p → (t = 0x01 ∨ t = 0x02)` still explodes.
+
+The failing probe, verbatim and complete:
+
+```lean
+veil module ProbeA
+individual p : Bool
+individual t : BitVec 8
+#gen_state
+after_init { p := false; t := (0 : BitVec 8) }
+action bump (generating : Bool) (now_ms : BitVec 64) { p := true }
+invariant [tags] p → (t = 0x01 ∨ t = 0x02)
+#gen_spec
+#check_invariants
+end ProbeA
+```
+
+`instPowNat` is `Nat`'s `Pow` instance; `BitVec`'s size arithmetic goes through `2 ^ n`, and the VC
+builder re-elaborates the invariant's terms without carrying the instance's universe levels. This is
+a **second, independent** upstream `BitVec` defect: #17's candidate fix (`hypTypesToSkipDestruct`
+covering `BitVec` in `veil_destruct`) does not touch the `#check_invariants` path, and fixing this
+one would not unblock `sat trace`. Both belong in the same upstream report, as two items.
+
+### `queue_tags` is hand-checked inductive
+
+Since the machine cannot check it, the argument is recorded here and must be re-checked by hand
+whenever an action touching `queued_tag` or `queued_data_present` changes. The invariant is
+`queued_data_present → (queued_tag = 0x01 ∨ queued_tag = 0x02)`.
+
+| Action | Effect on the two fields | Preserves? |
+|---|---|---|
+| `after_init` | `queued_data_present := false` | vacuously — antecedent false |
+| `frame_ping_handle` | `queued_data_present := true`, `queued_tag := 0x01` | yes — consequent's left disjunct |
+| `frame_pong_handle` | `queued_data_present := true`, `queued_tag := 0x02` | yes — consequent's right disjunct |
+| `ping_packet_event` | `queued_data_present := false` | vacuously |
+| `frame_timestamp_handle` | touches neither | yes — both fields unchanged |
+| `client_send_event` | touches neither | yes — both fields unchanged |
+| `finalize` | `pure ()` | yes |
+
+Every action either falsifies the antecedent or sets `queued_tag` to one of the two listed values,
+and the two that do neither write neither field. The invariant is inductive.
+
+### Scope
+
+`#check_invariants` is **not** on the M4b gate — the spike gates on `#gen_spec`, `#gen_tester` and
+the executable exchange — so this blocks no milestone. It is recorded because it removes the last
+route by which the minip port could have been machine-verified, and because it converts the port's
+one invariant into a hand-maintained obligation.
+
+## Entry #19 — `#gen_tester` rejects any action guarded on a theory immutable (T4.2, M4b blocker)
+
+The minip Ivy export list is four actions. `#gen_tester [frame_ping_handle,
+frame_timestamp_handle, ping_packet_event, client_send_event]` emits templates for the first two and
+rejects the last two, verbatim:
+
+```
+#gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a state
+  field nor a parameter of the action
+#gen_tester: template for `client_send_event` declares `th.request_len`, which is neither a state
+  field nor a parameter of the action
+```
+
+Measured one action at a time, so both errors are the *first* rejection each action produces rather
+than an artifact of ordering; the two-action list `[frame_ping_handle, frame_timestamp_handle]`
+elaborates clean.
+
+### Mechanism
+
+`ping_packet_event` guards on `require src = client_ep` / `require dst = server_ep`;
+`client_send_event` on those plus `require end_ ≤ request_len`. `client_ep`, `server_ep` and
+`request_len` are `immutable individual`s, so Veil puts them in `Theory`, not `State`
+(`Veil/Frontend/DSL/Module/Util/StateTheory.lean:197`), and after `veil_destruct only [Theory,
+State]` they appear in the goal as `th.client_ep`, `th.server_ep`, `th.request_len`.
+
+`templateFor` collects them happily — they are SMT-visible scalars and land in `visible`. The
+rejection is one level up, in `elabGenTester`:
+
+```lean
+let fields := mod.signature.filterMap fun sc => (find (Name.append `st sc.name)).map (sc, ·)
+let tracked := fields.map (·.2) ++ #[generating, now] ++ params
+```
+
+Every candidate is looked up under an `st.` prefix, so an immutable can never match, and
+`checkCommand`'s `.declare` arm throws on the first `th.<f>` it meets.
+
+### Why this is a `#gen_tester` gap and not a spec defect
+
+`th.client_ep` is a `BitVec 48` constant and `th.request_len` a `BitVec 16` — exactly the shape the
+sampler already pins for `st.<f>`, and their values are known to the runtime, which holds the
+`Theory` instance it passes to `Oracle.runLabel`. There is no solver-side difficulty: the fix is a
+theory slot on `ActionTemplate` (`Panther/Nct/Types.lean`, which today has `stateSyms` and
+`paramSyms` and no theory counterpart) plus the matching `th.<f>` lookup, tracking and quotation in
+`GenTester.lean`. Both files were outside T4.2's scope, so nothing was changed.
+
+**The spec was not touched to work around this.** `require src = client_ep` is a faithful port of
+`ivy_ping_client_behavior.ivy:51-56`; deleting it, or demoting the immutables to state fields, would
+buy a green build by weakening reviewed semantics. The `#gen_tester` list in `Spec.lean` carries the
+two theory-free actions and records both rejection strings in-line.
+
+### What this costs M4b, and what survives
+
+The R30 replacement gate — the executable 3-step exchange — was specified to end by *sampling*
+`ping_packet_event`'s template, which is precisely what cannot be emitted. The rest is unaffected,
+because `#gen_tester` still emits `nctModule` and `nctModule.exec` covers **all six** actions
+(`execAlts` iterates `mod.actions`, and `extractInternalMode` extracts every action regardless of
+the list). Measured under the two-action invocation, from the explicit post-`after_init` state with
+`client_ep = 0x0a0000014deb`, `server_ep = 0x0a000002115f`, `ping_word = 0x70696e67`:
+
+```
+1 pending true tag 0x01#8 data 0x70696e67#32          -- frame_ping_handle true 5 0x70696e67
+2 ts_present true ts_time 0x0000000000000005#64       -- frame_timestamp_handle true 5 5
+3 dp false tp false                                    -- ping_packet_event true 5 <c> <s> 1 <w> 5
+4 wrong-src outcomes [ping_packet_event:115:4]         -- same label with src = 0
+```
+
+Step 4 is the negative control: replacing `src` with `0` turns the success into an
+`assertionFailure` resolving to `Spec.lean:115`, which is `require src = client_ep`. So the
+theory-immutable guard is live and checkable *on replay*; only *generation* is blocked. That chain
+is the non-vacuity evidence R30 asked for, and it needs no template at all.
