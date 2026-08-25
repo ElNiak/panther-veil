@@ -5,4 +5,5 @@ import Panther.Nct.Smt.Session
 import Panther.Nct.Sampler
 import Panther.Nct.Oracle
 import Panther.Nct.Trace
+import Panther.Nct.Enumerate
 import Panther.Nct.Elab.GenTester

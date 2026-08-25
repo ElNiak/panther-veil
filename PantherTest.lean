@@ -6,3 +6,4 @@ import PantherTest.Sampler
 import PantherTest.GenTester
 import PantherTest.Oracle
 import PantherTest.Trace
+import PantherTest.Enumerate
