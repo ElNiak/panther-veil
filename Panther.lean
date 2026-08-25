@@ -6,5 +6,7 @@ import Panther.Nct.Sampler
 import Panther.Nct.Oracle
 import Panther.Nct.Trace
 import Panther.Nct.Enumerate
+import Panther.Nct.Serdes
 import Panther.Nct.Elab.GenTester
 import Panther.Protocols.Minip.Spec
+import Panther.Protocols.Minip.Serdes
