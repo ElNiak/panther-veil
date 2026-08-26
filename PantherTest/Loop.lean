@@ -51,3 +51,37 @@ open PantherTest.Loop PantherTest.Udp
   IO.println <|
     s!"verdict {out.verdict.tag} twenty-iterations {out.iterationsDone == 20} " ++
     s!"all-gen {out.log.events.all (·.dir == .gen)} step-sampled {stepSampled}"
+
+/-!
+### The harness-exception path
+
+A `Conn` opened without a peer, against an `outgoing` that always emits: whichever action the
+scheduler draws first reaches `conn.send`, which throws `Conn.send: no peer configured`
+(`Panther/Nct/Runtime/Udp.lean`). `Loop.run` has to turn that into a `tester_bug` verdict carrying
+D21-shaped metrics, instead of letting it escape and take the trace and the metrics with it.
+
+Nothing is logged, because the event never went out. The iteration that threw contributes no
+counter increments either — Lean rolls a `do` block's `let mut` updates back when an exception
+escapes it — so what the guard pins is that `per_action` still carries an entry per template, not
+that it counted a sample.
+-/
+
+/--
+info: verdict tester_bug; done-0 true; no-events true; per-action-both true
+reason: Conn.send: no peer configured
+-/
+#guard_msgs in
+#eval show IO Unit from do
+  let conn ← Conn.open (loopback 0)
+  let ch ← Std.CloseableChannel.new (α := Datagram)
+  let _ ← conn.startReceiver ch
+  let out ← Loop.run Toy.nctModule {} conn ch (fun _ => some (ByteArray.mk #[0]))
+    (fun _ _ _ => .ok [])
+    { seed := 42, iterations := 20, timeoutMs := 5000 }
+  conn.stop
+  let bothEntries :=
+    (perActionSamples out.metrics "step").isSome && (perActionSamples out.metrics "noop").isSome
+  IO.println <|
+    s!"verdict {out.verdict.tag}; done-0 {out.iterationsDone == 0}; " ++
+    s!"no-events {out.log.events.isEmpty}; per-action-both {bothEntries}"
+  IO.println s!"reason: {out.verdict.reason}"
