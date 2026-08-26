@@ -26,6 +26,7 @@ spike's conclusions stay traceable to the evidence that produced them.
 | 18 | An `invariant` that **mentions** a `BitVec`-valued state field, in a module carrying `#check_invariants` | **Blocks every inductiveness VC** with `incorrect number of universe levels instPowNat`; the initialization VC and every `doesNotThrow` VC still pass. On `Minip` all six actions fail identically — including `finalize`, whose body is `pure ()`, which places the defect in VC *construction* rather than in any action body. This is a **second, independent** upstream `BitVec` defect alongside #17: #17 blocks `sat`/`unsat trace` through `veil_bmc`'s `veil_destruct`, this one blocks `#check_invariants`, and neither is fixed by the other's candidate fix. Consequence: `queue_tags` cannot be machine-checked, so it is **hand-checked inductive** (see the prose entry). Corrects #17's "`#check_invariants` looked unaffected", which was measured under `lean env lean` and is superseded. | `lean_run_code` probes `ProbeBoolOnly` / `ProbeBoolBv` / `ProbeA` / `ProbeB` (minimization below); `#check_invariants` on `Panther/Protocols/Minip/Spec.lean` (6/6 inductiveness VCs 💥, init ✅) |
 | 19 | An action whose enabledness mentions a **theory immutable** — `require src = client_ep` (`ping_packet_event`), `require end_ ≤ request_len` (`client_send_event`) | **Supported since ruling R32 (2026-08-25); `#gen_tester` REJECTED the action before it.** The enabledness formula names the immutable as `th.<f>`, and `elabGenTester` used to build its `tracked` set from ``mod.signature.filterMap (find (Name.append `st sc.name))`` — only `st.`-prefixed *mutables* ever entered it — so ``checkCommand``'s `.declare` arm threw: ``#gen_tester: template for `ping_packet_event` declares `th.client_ep`, which is neither a state field nor a parameter of the action``, and the same for ``client_send_event`` / ``th.request_len``. R32 rules a theory immutable a legitimate template symbol: `ActionTemplate.theorySyms` carries `(SMT symbol, field, sort)` for every immutable of the module on the same all-fields terms as `stateSyms` (R24), `NctModule.readTheoryField` reads one back off the `Theory` instance, and `elabGenTester` tracks `th.<f>` exactly as it tracks `st.<f>`. The **binding cadence differs and that is the whole content of the ruling**: the theory is constant for a run, so a session binds it once at startup, where the state is re-bound whenever the runtime moves on. Non-scalar theory fields are still rejected, by a guard mirroring R26's: ``theory field `f : T` is neither `Bool` nor `BitVec k`; the SMT-visible theory must be scalar (AR-7)``. All four minip exported actions now carry a template. | `Panther/Nct/Types.lean` (`theorySyms`, `readTheoryField`); `Panther/Nct/Elab/GenTester.lean` `templateFor` (the scalar guard), `elabGenTester` (`thFields`, `tracked`, `readTheoryAlts`); `Panther/Protocols/Minip/Spec.lean` (`#gen_tester` over all four actions); `PantherTest/MinipTemplates.lean` (`bindTheory`, the packet and send sampling guards) |
 | 20 | Ivy's `now_millis_last_bp`, a host-computed elapsed time, ported as `current_time := now_ms - last_bp_ms` | **Supported, but the subtraction is `BitVec 64` arithmetic and therefore wraps.** Ivy's timer is monotonic by construction; the Veil port takes `now_ms` as a parameter, so nothing in the spec forces it to be. If the runtime ever feeds a `now_ms` below `last_bp_ms` — a wall-clock regression, an NTP step, or a per-connection clock — `current_time` becomes a value near `2^64`, and `frame_pong_handle`'s `require current_time < 3000` reads that as a spec violation the IUT did not commit. **Runtime obligation (T5.2/T5.3): `now_ms` must be a monotonic count of milliseconds since tester start, never a wall-clock read.** | `Panther/Protocols/Minip/Spec.lean` `frame_ping_handle`, `frame_pong_handle`; `BitVec.sub` is wrapping (`Fin` subtraction mod `2^64`) |
+| 21 | Ivy's `after init` — the state the generated tester starts every run from (`ping_application.ivy:12-14`, `ivy_ping_client_behavior.ivy:43-49`) | **Needs an extraction `#gen_spec` does not perform.** After `#gen_spec` the environment holds `M.initializer`, `M.initializer.ext` and `M.Init`, but no `M.initializer.ext.extracted`: nothing runnable computes the post-`after_init` state, and the only executable value of the state type is `default`, which zeroes every field. That default is **not** the initial state — minip's `after_init` ends `ping_data := ping_word`, so a runtime seeded from `default` would quietly test the `ping_data = 0` case (the reason `PantherTest/MinipTemplates.lean` writes `initState` out by hand rather than taking `default`). `#gen_tester` therefore calls `Veil.Extract.specializeAndExtractInitializer` itself and emits `NctModule.init : ρ → Option σ` = ``extractValidStates (M.initializer.ext.extracted Theory State) th default |>.findSome? id``. Measured on minip: the outcome list is a **singleton success**, and running it from a deliberately junk pre-state (every field the opposite of `initState`'s) still reproduces `initState` field for field — `after_init` assigns all fourteen, so the `default` seed is inert. Consequence recorded below: inserting this extraction ahead of the template loop permuted the `declare-const` order of two pinned templates, which were re-pinned, not weakened. | `Panther/Nct/Types.lean:51` (`init`); `Panther/Nct/Elab/GenTester.lean:250` (`extractedInitializerName`), `:260` (`extractInitializer`), `:287` (the call), `:387` (the emission); `Veil/Frontend/DSL/Action/Extract.lean:247` (`specializeAndExtractInitializer`), `:394` (`extractValidStates`); `PantherTest/Init.lean` (`#guard_msgs`, both modules); `PantherTest/MinipTemplates.lean:223`, `:261` (the re-pinned order) |
 
 ## Two independent constraints
 
@@ -1060,3 +1061,108 @@ From the explicit post-`after_init` state with `client_ep = 0x0a0000014deb`,
 The executable 3-step exchange R30 asked for is unchanged and still passes, negative control
 included — replacing `src` with `0` still resolves to `Spec.lean`'s `require src = client_ep`.
 It no longer stands in for the sampling assertion, which is now made directly.
+
+## Entry #21 — `after_init` becomes `NctModule.init` (T5.0)
+
+### What `#gen_spec` leaves behind, and what it does not
+
+`#gen_spec` on `Minip` defines `Minip.initializer`, `Minip.initializer.ext` and `Minip.Init`. None
+of the three is executable: the first two are `VeilM` terms awaiting extraction and the third is
+the initial-state *predicate* the invariant VCs use. `Minip.initializer.ext.extracted` — the name
+Veil's own extraction machinery produces — is absent, because upstream `#gen_spec` never runs
+`specializeAndExtractInitializer`. Only two paths do: `#extract`, whose `elab_rules` calls
+`specializeAndExtract` (`Veil/Frontend/DSL/Action/Extract.lean:277`, `:290`), and the model
+checker's `Module.ensureExecutableModelCheckerDefinitions`, which reaches the same command through
+`Extract.runGenExtractCommand` (`Veil/Frontend/DSL/Module/Elaborators.lean:356-366`). Measured
+directly on a module that runs `#gen_spec` and nothing else: `ProbeBv64.initializer` `true`,
+`ProbeBv64.initializer.ext` `true`, `ProbeBv64.Init` `true`,
+`ProbeBv64.initializer.ext.extracted` **`false`**.
+
+So before this task the only value of type `Minip.State Minip.FieldConcreteType` a runtime could
+name was `default`, and `default` zeroes every field. Minip's `after_init` ends
+`ping_data := ping_word`, so a run seeded from `default` would begin with `ping_data = 0` and the
+ping sampler would draw `0` instead of the ping word — the exact reason
+`PantherTest/MinipTemplates.lean` spells `initState` out by hand instead of writing `default`.
+Decision D18 rules that the runtime must obtain the initial state by *running* `after_init`.
+
+### The extraction
+
+`#gen_tester` now performs the initializer extraction itself, immediately after the internal-mode
+extraction of the actions:
+
+```lean
+def extractedInitializerName : Name :=
+  Veil.toExtractedName (Veil.toExtName Veil.initializerName)
+
+def extractInitializer (mod : Veil.Module) : CommandElabM Unit := do
+  unless (← getEnv).contains (mod.name ++ extractedInitializerName) do
+    Veil.Extract.specializeAndExtractInitializer (injectedBinders := #[])
+      (extraDsimpsForSpecialize := #[]) (κ := mkIdent ``Std.Format) (useWeak := false) mod
+```
+
+`injectedBinders`, `extraDsimpsForSpecialize`, `κ` and `useWeak` are the `variable` binders of
+`section Extraction` (`Extract.lean:173-175`), so they are named arguments preceding `mod`, exactly
+as `extractInternalMode` passes them. `intoMonadicActions` is *not* among them:
+`specializeAndExtractInitializer` fixes it to `true` in its own body (`:248`), which is what makes
+the result a `VeilMultiExecM` rather than a partial `ConstrainedExtractResult`. Its signature,
+measured:
+
+```
+Minip.initializer.ext.extracted : (ρ σ : Type) →
+  [σ_sub : IsSubStateOf (Minip.State Minip.FieldConcreteType) σ] →
+    [ρ_sub : IsSubReaderOf Minip.Theory ρ] → Veil.VeilMultiExecM Std.Format ℤ ρ σ PUnit.{1}
+```
+
+— the same `(ρ, σ)` prefix the per-action extractions take, so the emission spells it
+`($extracted $theoryT $stateT)` like `nctModule.exec` does.
+
+Mode: the initializer is extracted through `.ext` (external), where ruling R27 has the *actions*
+extracted in internal mode so a failed `require` raises `assertionFailure` instead of pruning the
+path. The distinction has nothing to bite on here — `after_init` carries no `require` — and the
+name `specializeAndExtractInitializer` produces is fixed to the `.ext` one regardless.
+
+### The emitted field
+
+```lean
+      init := fun th =>
+        (Veil.Extract.extractValidStates ($(mkIdent extractedInitializerName) $theoryT $stateT) th
+          default).findSome? id
+```
+
+`default` here is the module-scoped `Inhabited (State FieldConcreteType)` instance, in scope
+because `#gen_tester` elaborates inside the module block; outside it, `Inhabited (Minip.State
+Minip.FieldConcreteType)` does not synthesize at all. It is the *seed* handed to `after_init`, not
+the answer, and two measurements say it does not leak into the answer:
+
+* the outcome list is a **singleton**, and its single element is a success —
+  `(extractAllOutcomes MInit th st).length = 1`, `(extractValidStates MInit th st).map (·.isSome)
+  = [true]` — so `findSome? id` is picking the only outcome there is, not the first of several;
+* run from a **junk** pre-state (`ping_frame_pending := true`, `queued_tag := 0xff`,
+  `queued_data := 0xdeadbeef`, `ping_data := 0xcafebabe`, … — every field the opposite of
+  `initState`'s), the result is byte-identical to `initState`, `ping_data = 0x70696e67` included.
+  Minip's `after_init` assigns all fourteen state fields, so the seed is inert.
+
+The guard in `PantherTest/Init.lean` pins both modules at once: `Toy.nctModule.init {}` gives
+`some false` for `x` (`Toy`'s `Theory` is fieldless, so `{}` constructs it), and
+`Minip.nctModule.init th` compares equal to the hand-written `initState` through
+`nctModule.stateJson`. The two are now redundant by construction — which is the point: `initState`
+stops being an unchecked hand transcription of the `after_init` block and becomes a cross-check
+against it.
+
+### Side effect: an emitted template's `declare-const` order is a function of elaboration history
+
+Inserting `extractInitializer mod` ahead of the template loop permuted the `declare-const` lines of
+`Minip.frame_ping_handle.template.smt` and `Minip.client_send_event.template.smt`. The symbol set,
+the sorts and the assertion are identical in both; only the order of the declarations lean-smt
+itself emits moved. The order comes from `Smt.genUniqueFVarNames` / `Smt.prepareSmtQuery`
+(`Panther/Nct/Elab/GenTester.lean:178-179`), which name free variables in an order that depends on
+how many were created earlier in the file — so *any* command run before the template loop permutes
+it.
+
+The new order is deterministic: two full re-elaborations of `Panther/Protocols/Minip/Spec.lean`
+(touching `GenTester.lean` between them) produce byte-identical output. SMT-LIB declarations are
+unordered, so nothing about the sampled set changes, and every sampling guard in
+`PantherTest/MinipTemplates.lean` still passes untouched. The two snapshots at `:223` and `:261`
+were therefore **re-pinned to the new order, not relaxed** — they still compare the full text
+verbatim. Anyone adding a command to `elabGenTester` before the `for act in listed` loop should
+expect to re-pin them again, and should check that the diff is a permutation before doing so.

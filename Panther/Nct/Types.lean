@@ -45,6 +45,10 @@ deriving Repr, Inhabited
 /-- Everything the generic runtime needs from one Veil module. -/
 structure NctModule (ρ σ κ : Type) where
   templates : Array ActionTemplate
+  /-- The state `after_init` leaves under a theory, or `none` if the initializer has no successful
+  outcome. Emitted from Veil's own extracted initializer (`M.initializer.ext.extracted`), never
+  hand-copied: the type default zeroes every field and is not the initial state (diary #6). -/
+  init : ρ → Option σ
   exec : κ → ρ → σ → List (Veil.ExecutionOutcome Int σ)
   mkLabel : String → Bool → BitVec 64 → Array Value → Option κ
   labelName : κ → String

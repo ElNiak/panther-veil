@@ -245,9 +245,27 @@ def extractInternalMode (mod : Veil.Module) : CommandElabM Unit := do
         (extraDsimpsForSpecialize := #[]) (κ := mkIdent ``Std.Format)
         (useWeak := false) (intoMonadicActions := true) mod act.info
 
+/-- The name Veil gives the extracted initializer: `M.initializer.ext.extracted`
+(`Veil/Frontend/DSL/Action/Extract.lean:247`, `specializeAndExtractInitializer`). -/
+def extractedInitializerName : Name :=
+  Veil.toExtractedName (Veil.toExtName Veil.initializerName)
+
+/-- Extracts `after_init` through Veil's own initializer extraction, skipping it if already
+present. `specializeAndExtractInitializer` fixes the external mode and `intoMonadicActions := true`,
+so the result is a `VeilMultiExecM` that `Veil.Extract.extractValidStates` runs. External is right
+here where the actions need internal (ruling R27): `after_init` carries no `require`, so the mode
+distinction has nothing to bite on. `#gen_spec` alone leaves no extracted initializer behind, so
+without this the runtime would have to read the initial state off the type default, which zeroes
+every field. -/
+def extractInitializer (mod : Veil.Module) : CommandElabM Unit := do
+  unless (← getEnv).contains (mod.name ++ extractedInitializerName) do
+    Veil.Extract.specializeAndExtractInitializer (injectedBinders := #[])
+      (extraDsimpsForSpecialize := #[]) (κ := mkIdent ``Std.Format) (useWeak := false) mod
+
 open Lean.Parser.Term in
 /-- Elaborates `#gen_tester [act₁, …]`: builds one SMT template per listed action, extracts every
-action of the module in internal mode, and emits `M.<act>.template` and `M.nctModule`. -/
+action of the module in internal mode and the initializer in external mode, and emits
+`M.<act>.template` and `M.nctModule`. -/
 @[command_elab genTester]
 def elabGenTester : CommandElab := fun stx => do
   let `(#gen_tester [$actIds:ident,*]) := stx | throwUnsupportedSyntax
@@ -266,6 +284,7 @@ def elabGenTester : CommandElab := fun stx => do
     if (actIds.getElems.extract 0 i).any (·.getId == id.getId) then
       throwErrorAt id "#gen_tester: `{id.getId}` is listed twice"
   extractInternalMode mod
+  extractInitializer mod
   let mut emitted : Array Emitted := #[]
   let mut stateFields : Array (Veil.StateComponent × SymbolInfo) := #[]
   let mut theoryFields : Array (Veil.StateComponent × SymbolInfo) := #[]
@@ -365,6 +384,9 @@ def elabGenTester : CommandElab := fun stx => do
   let nctModule := mkIdent `nctModule
   elabCommand (← `(def $nctModule : Panther.Nct.NctModule $theoryT $stateT $(Veil.labelType) := {
       templates := #[$templates,*]
+      init := fun th =>
+        (Veil.Extract.extractValidStates ($(mkIdent extractedInitializerName) $theoryT $stateT) th
+          default).findSome? id
       exec := fun l th st => match l with $(matchAlts execAlts):matchAlt*
       mkLabel := fun name generating now_ms vals =>
         match name, vals with $(matchAlts mkLabelAlts):matchAlt*
