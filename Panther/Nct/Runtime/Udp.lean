@@ -22,7 +22,8 @@ structure Datagram where
   bytes : ByteArray
   /-- Who sent it. -/
   src : SocketAddressV4
-  /-- Milliseconds since `Conn.open`, read on arrival. -/
+  /-- Milliseconds since `Conn.open`, read by the receiver once it holds the datagram — after
+  the stop-flag check, so a fraction of a millisecond after the datagram actually arrived. -/
   tMs : Nat
 
 /-- A bound UDP socket, its run-relative clock and its stop flag. -/
@@ -72,8 +73,13 @@ def Conn.selfAddr (c : Conn) : SocketAddressV4 :=
   else c.local
 
 /-- Spawns the receiver on a dedicated thread: blocks in `recv`, timestamps each datagram and pushes
-it into `ch`; returns after `stop` (the wake-up datagram is dropped), closing `ch` on the way out so
-the consumer sees `none`. Errors close the channel too. -/
+it into `ch`; returns once `stop` has set the flag, closing `ch` on the way out so the consumer sees
+`none`. Errors close the channel too.
+
+The flag is checked before the datagram is looked at, so the *first* datagram to arrive after `stop`
+is discarded whatever it is: normally the wake-up, but a real peer datagram that wins that race is
+the one dropped instead — silently, and the wake-up is then left unread on the abandoned socket. At
+most one datagram is lost per `stop`. -/
 def Conn.startReceiver (c : Conn) (ch : Std.CloseableChannel Datagram) :
     IO (Task (Except IO.Error Unit)) := do
   let push (d : Datagram) : IO Unit :=
