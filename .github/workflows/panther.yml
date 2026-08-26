@@ -16,5 +16,4 @@ jobs:
       - run: lake exe cache get
       # `-R` is required: `lake exe cache get` configures the workspace first, and Lake stores `-K`
       # options in the lakefile trace, so a bare `-KskipWidget=1` would be silently ignored.
-      # Add `panther_veil_minip` to this line once `Panther/Protocols/Minip/Main.lean` lands (T5.3).
-      - run: lake build -R -KskipWidget=1 Panther PantherTest
+      - run: lake build -R -KskipWidget=1 Panther PantherTest panther_veil_minip

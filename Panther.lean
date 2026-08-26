@@ -15,3 +15,4 @@ import Panther.Protocols.Minip.Serdes
 import Panther.Protocols.Minip.Shim
 import Panther.Nct.Runtime.Udp
 import Panther.Nct.Runtime.Loop
+import Panther.Protocols.Minip.Tester
