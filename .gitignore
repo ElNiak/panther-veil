@@ -15,3 +15,5 @@ widget/node_modules/
 # Profiler output
 *.json
 profiles/
+__pycache__/
+*.pyc
