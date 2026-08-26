@@ -12,3 +12,5 @@ import PantherTest.Serdes
 import PantherTest.Shim
 import PantherTest.Init
 import PantherTest.Udp
+import PantherTest.Scheduler
+import PantherTest.Loop

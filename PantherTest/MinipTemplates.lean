@@ -1,3 +1,4 @@
+import Panther.Nct.Bind
 import Panther.Nct.Oracle
 import Panther.Nct.Sampler
 import Panther.Protocols.Minip.Spec
@@ -55,62 +56,14 @@ def summarize (t : ActionTemplate) : String :=
 def showTheorySyms (t : ActionTemplate) : String :=
   String.intercalate ", " (t.theorySyms.toList.map fun (sym, f, s) => s!"{sym}->{f}:{showSort s}")
 
-/-- Pins every theory symbol of `t` to its value in `th`.
-
-Called once per session, before any sampling: the theory is fixed for a whole run, so unlike the
-pre-state it never needs re-binding. The values are read back through
-`Minip.nctModule.readTheoryField`, so the binding exercises the emitted metadata rather than a
-hand-copied table.
-
-Args:
-  s: an open session over `t.smt`.
-  t: the template whose theory symbols are to be pinned.
-  theory: the theory instance to pin them to.
-
-Raises:
-  `IO.userError` if a template symbol is absent from the session, or if `readTheoryField` does not
-  know a field the template names.
--/
-def bindTheory (s : Session) (t : ActionTemplate) (theory : Minip.Theory) : IO Unit := do
-  for (sym, field, _) in t.theorySyms do
-    let some v := Minip.nctModule.readTheoryField theory field
-      | throw <| IO.userError s!"nctModule.readTheoryField does not know the field `{field}`"
-    s.assert (← s.mkEq (← s.sym! sym) (← s.mkValue v))
-
-/-- Pins every pre-state symbol of `t` to its value in `st`, plus `generating` and `now_ms`.
-
-The field values are read back through `Minip.nctModule.readField`, so the binding exercises the
-emitted metadata rather than a hand-copied table. Asserted at the solver's base scope, so the
-bindings outlive the push/pop `Sampler.sample` does around each proposal.
-
-Args:
-  s: an open session over `t.smt`.
-  t: the template whose symbols are to be pinned.
-  st: the pre-state to pin them to.
-  generating: the value for the template's `generating` symbol.
-  now: the value for the template's `now_ms` symbol.
-
-Raises:
-  `IO.userError` if a template symbol is absent from the session, or if `readField` does not know a
-  field the template names.
--/
-def bindState (s : Session) (t : ActionTemplate) (st : Minip.State Minip.FieldConcreteType)
-    (generating : Bool) (now : Nat) : IO Unit := do
-  for (sym, field, _) in t.stateSyms do
-    let some v := Minip.nctModule.readField st field
-      | throw <| IO.userError s!"nctModule.readField does not know the field `{field}`"
-    s.assert (← s.mkEq (← s.sym! sym) (← s.mkValue v))
-  s.assert (← s.mkEq (← s.sym! t.generatingSym) (← s.mkValue (.bool generating)))
-  s.assert (← s.mkEq (← s.sym! t.nowSym) (← s.mkValue (.bv 64 now)))
-
 /-- Draw `count` parameter tuples for `t` from one session with `th`, `st`, `generating` and `now`
 bound. `none` means the sampler reported the action disabled. -/
 def drawBound (t : ActionTemplate) (st : Minip.State Minip.FieldConcreteType) (generating : Bool)
     (now seed count : Nat) : IO (Option (List (Array Value))) := do
   let tm ← cvc5.Env.runIO cvc5.TermManager.new
   let s ← Session.create tm t.smt seed
-  bindTheory s t th
-  bindState s t st generating now
+  Bind.bindTheory s t Minip.nctModule th
+  Bind.bindState s t Minip.nctModule st generating now
   let mut gen := mkStdGen seed
   let mut out : List (Array Value) := []
   for _ in [0:count] do
