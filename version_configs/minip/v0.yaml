@@ -1,6 +1,0 @@
-version: "v0"
-commit: "feat/spike"
-
-client:
-  network: {port: 4997}   # the tester's own bind port (D23)
-  target:  {port: 4443}   # the ping_pong server's port

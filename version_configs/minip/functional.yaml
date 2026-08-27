@@ -1,0 +1,9 @@
+# Named after the minip protocol version, not the tester build: the protocol
+# registry (minip.py) defines the version namespace, and `commit` carries the
+# tester's own build identity. This mirrors panther_ivy/version_configs/minip/.
+version: "functional"
+commit: "feat/spike"
+
+client:
+  network: {port: 4997}   # the tester's own bind port (D23)
+  target:  {port: 4443}   # the ping_pong server's port

@@ -1,0 +1,9 @@
+# The tester's ports do not vary with the IUT variant; this file exists because
+# the framework selects a version config by the protocol version, and `fast` is
+# the fallback variant when the functional server exits before the tester is done.
+version: "fast"
+commit: "feat/spike"
+
+client:
+  network: {port: 4997}   # the tester's own bind port (D23)
+  target:  {port: 4443}   # the ping_pong server's port

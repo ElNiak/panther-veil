@@ -17,7 +17,7 @@ from panther.config.core.models.service import (
 class PantherVeilVersion(VersionBase):
     """Version information for a panther_veil tester build."""
 
-    version: str = Field(default="v0", description="Tester build identifier")
+    version: str = Field(default="functional", description="Protocol version this build targets")
     commit: str = Field(default="", description="Git commit of the fork")
     client: Dict[str, Any] = Field(
         default_factory=dict, description="Client-role ports"
@@ -43,7 +43,7 @@ class PantherVeilConfig(ServiceConfig):
     protocol: ProtocolConfig = Field(
         default_factory=lambda: ProtocolConfig(
             name="minip",
-            version="v0",
+            version="functional",
             role="client",
             target="ping_pong_server",
         )
