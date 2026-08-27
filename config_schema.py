@@ -48,6 +48,10 @@ class PantherVeilConfig(ServiceConfig):
             target="ping_pong_server",
         )
     )
+    version: Optional[PantherVeilVersion] = Field(
+        default=None,
+        description="Resolved version configuration, loaded from version_configs/<protocol>/",
+    )
     test: str = Field(default="ping_server_test", description="Tester program")
     seed: int = Field(default=0, ge=0, description="PRNG + cvc5 seed")
     iterations: int = Field(default=100, ge=1, description="Counted events")
