@@ -4,3 +4,8 @@ widget/node_modules/
 Benchmarks/
 Examples/
 docs/
+__pycache__/
+*.pyc
+.claude/
+.github/
+scripts/measure/results/
