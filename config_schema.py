@@ -1,7 +1,7 @@
 """Configuration schema for the panther_veil (Veil / Lean 4 NCT) tester plugin."""
 
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import Any, ClassVar, Dict, Optional
 
 from pydantic import Field
 
@@ -19,6 +19,12 @@ class PantherVeilVersion(VersionBase):
 
     version: str = Field(default="v0", description="Tester build identifier")
     commit: str = Field(default="", description="Git commit of the fork")
+    client: Dict[str, Any] = Field(
+        default_factory=dict, description="Client-role ports"
+    )
+    server: Dict[str, Any] = Field(
+        default_factory=dict, description="Server-role ports"
+    )
 
 
 class PantherVeilConfig(ServiceConfig):
