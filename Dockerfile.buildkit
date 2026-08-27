@@ -93,7 +93,10 @@ ARG VERSION
 WORKDIR /opt/panther_veil
 COPY --from=build /staging/panther_veil_minip ./panther_veil_minip
 COPY --from=build /staging/lib/ ./lib/
-ENV LD_LIBRARY_PATH=/opt/panther_veil/lib:$LD_LIBRARY_PATH
+# Set outright rather than prepended: panther_base_service defines no LD_LIBRARY_PATH,
+# so appending ":$LD_LIBRARY_PATH" would leave a trailing empty entry, which the
+# dynamic loader reads as the current working directory.
+ENV LD_LIBRARY_PATH=/opt/panther_veil/lib
 
 RUN mkdir -p /app/logs/panther_veil /app/coordination
 
