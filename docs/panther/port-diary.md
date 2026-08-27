@@ -1166,3 +1166,54 @@ unordered, so nothing about the sampled set changes, and every sampling guard in
 were therefore **re-pinned to the new order, not relaxed** — they still compare the full text
 verbatim. Anyone adding a command to `elabGenTester` before the `for act in listed` loop should
 expect to re-pin them again, and should check that the diff is a permutation before doing so.
+
+## Entry #23 — the loopback verdict table, first run (T5.4, M5 gate)
+
+The eight-case table in `PantherTest/Loopback.lean` matched its `#guard_msgs` snapshot on the
+**first** execution — no change to `Runtime/Udp.lean`, `Runtime/Loop.lean` or `Scheduler.lean` was
+needed. That is the first time the UDP runtime, the weighted scheduler and the main loop have run
+at all; every prior gate exercised the sampler and oracle in process.
+
+```
+functional             pass
+pongAsPing             spec_violation:frame_ping_handle
+truncated13            malformed_wire
+noTimestamp5           malformed_wire
+doublePong             spec_violation:frame_pong_handle
+unsolicitedAfterFirst  spec_violation:frame_pong_handle
+garbageByte            pass
+slow3500               spec_violation:frame_pong_handle
+```
+
+`PantherTest.FakeServer` compiled in 485 ms; `PantherTest.Loopback` in 10 s, which is the whole
+eight-case run (40 iterations each, one of them deliberately sleeping 3.5 s). Plan risk 1 is
+therefore closed: the dedicated-thread receiver reaching the main loop through
+`Std.CloseableChannel` behaves as the toolchain sources said it would, and the `Async.toIO` fallback
+recorded in T5.1 Step 4 was not needed. `doublePong` resolved at 40 iterations, so D28's estimate
+held and no bump to 80 was required.
+
+### Two environment facts, neither a defect in the tester
+
+**The `#eval` needs permission to open sockets.** Under a restricted sandbox the build fails with
+
+```
+error: PantherTest/Loopback.lean:37:0: operation not permitted (error code: 4294967295)
+```
+
+and `#guard_msgs` then reports a snapshot mismatch whose `+` side is that same error. The mismatch
+is a symptom, not the cause — the elaborator runs the `#eval`, so the sockets are opened at *build*
+time. Build this module with socket access or the M5 gate cannot be evaluated.
+
+**The macOS host binary is `SIGKILL`ed at startup.** `.lake/build/bin/panther_veil_minip --help`
+exits 137 with no output, with or without a sandbox, on both `--help` and no arguments. It is not a
+signing problem: the binary is `Mach-O 64-bit arm64`, adhoc/linker-signed, and `codesign -v` passes.
+`main` handles `--help` on its first line (`Main.lean:91`), so the process dies before Lean's
+runtime initialises rather than anywhere in the CLI.
+
+This does not gate M5 and is not worth chasing: the host binary is scaffolding. The artifact that
+ships is the **Linux** binary built inside the tester image, and the loopback evidence above comes
+from the `#eval`, which runs in the elaborator and never touches this executable. The
+`panther_veil_minip --help` check therefore moves into the container (Part IV Task 6 Step 1,
+`docker run --rm panther_veil:dev "/opt/panther_veil/panther_veil_minip --help"`), which is also
+where `panther_ivy` proves its own binary. Revisit the macOS kill only if the same symptom appears
+in-container.
