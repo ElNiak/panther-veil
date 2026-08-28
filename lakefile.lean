@@ -211,11 +211,26 @@ where
     let elapsed := (← IO.monoMsNow) - startTime
     return (timedOut, elapsed, exitCode, stdout, stderr)
 
+/-- Source of the C23 symbol shim; see `native/isoc23_compat.c` for why it exists. -/
+input_file isoc23CompatSrc where
+  path := "native" / "isoc23_compat.c"
+  text := true
+
+/-- The shim object linked into the executable. It compiles to an empty translation
+unit on every platform whose glibc already exports the `__isoc23_*` entry points. -/
+target isoc23CompatObj pkg : FilePath := do
+  let srcJob ← isoc23CompatSrc.fetch
+  let oFile := pkg.buildDir / "native" / "isoc23_compat.o"
+  buildO (compiler := "clang") oFile srcJob #["-std=gnu11", "-O2", "-fPIC"]
+
 lean_lib Panther where
   roots := #[`Panther]
 
 lean_lib PantherTest where
   roots := #[`PantherTest]
 
+-- moreLinkObjs, not a lean_lib dependency: the undefined symbols come from the
+-- prebuilt cvc5 archives, so the shim has to reach this link specifically.
 lean_exe panther_veil_minip where
   root := `Panther.Protocols.Minip.Main
+  moreLinkObjs := #[isoc23CompatObj]
