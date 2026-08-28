@@ -57,24 +57,31 @@ ENV PATH=/root/.elan/bin:$PATH
 
 WORKDIR /opt/panther_veil
 
-# Manifest first so the Mathlib restore is its own cached layer: a later Lean
-# source edit re-runs only the Panther build, not the multi-GB cache fetch.
-COPY lean-toolchain lakefile.lean lake-manifest.json ./
-RUN (lake exe cache get || lake exe cache get)
-
 COPY . .
-# -R is mandatory: Lake stores -K options in the lakefile trace (lakefile.lean:94-96)
-# and `cache get` above already configured the workspace.
-RUN (lake build -R -KskipWidget=1 panther_veil_minip \
-     || (rm -rf .lake/packages/cvc5 && lake build -R -KskipWidget=1 panther_veil_minip)) \
-    && test -x .lake/build/bin/panther_veil_minip
 
-# Stage the binary with every shared object except those glibc itself guarantees.
-# Denylist, not allowlist: panther_base_service ships no gmp (services/Dockerfile
-# has no libgmp) and Lean links GMP, so an allowlist keyed on libc++ would drop
-# libgmp.so.10 and the binary would die at load. Both stages share one base and one
-# glibc, so copying a library the base already has is harmless; missing one is not.
-RUN mkdir -p /staging/lib && \
+# Restore, build and stage in ONE layer. The .lake cache mount is deliberate: a
+# full Lean build of Veil, lean-smt and Mathlib takes ~2.4h under emulation, and
+# because `force_build_docker_image` passes --no-cache the layer cache cannot be
+# relied on -- but cache mounts survive --no-cache, so this is what makes a retry
+# cost minutes. It also forces the single RUN: a cache mount is not part of the
+# image layer, so a following RUN would find .lake empty.
+#
+# `cache get` runs inside the mount too, so a cold or evicted cache re-fetches
+# Mathlib rather than silently rebuilding it from source, which would take hours.
+# -R is mandatory: Lake stores -K options in the lakefile trace
+# (lakefile.lean:94-96), so the flag must be repeated on every invocation.
+#
+# The staging copy has to happen here, before the mount goes away. Denylist, not
+# allowlist: panther_base_service ships no gmp (services/Dockerfile has no libgmp)
+# and Lean links GMP, so an allowlist keyed on libc++ would drop libgmp.so.10 and
+# the binary would die at load. Both stages share one base and one glibc, so
+# copying a library the base already has is harmless; missing one is not.
+RUN --mount=type=cache,target=/opt/panther_veil/.lake,id=veil-lake-${TARGETARCH},sharing=locked \
+    (lake exe cache get || lake exe cache get) && \
+    (lake build -R -KskipWidget=1 panther_veil_minip \
+     || (rm -rf .lake/packages/cvc5 && lake build -R -KskipWidget=1 panther_veil_minip)) && \
+    test -x .lake/build/bin/panther_veil_minip && \
+    mkdir -p /staging/lib && \
     cp .lake/build/bin/panther_veil_minip /staging/ && \
     ldd .lake/build/bin/panther_veil_minip \
       | awk '/=> \//{print $3}' \

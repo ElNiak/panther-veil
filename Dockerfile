@@ -7,8 +7,13 @@
 # buildkit variant (docker_builder.py:1068). Deleting this file fails service
 # preparation even though the buildkit file is the one actually built.
 #
-# Differences from Dockerfile.buildkit: no `# syntax=` directive and no
-# `RUN --mount=type=cache` (both BuildKit-only). Keep the rest in sync.
+# Differences from Dockerfile.buildkit, all forced by the absence of BuildKit:
+# no `# syntax=` directive and no `RUN --mount=type=cache`. Because the buildkit
+# variant caches /opt/panther_veil/.lake across builds, it also has to do the
+# restore, build and staging in a single RUN -- a cache mount is invisible to a
+# later layer. This file cannot cache, so it keeps the readable multi-RUN form
+# and the manifest-first split, which is its only source of reuse. The apt
+# package sets must stay identical; a unit test enforces that.
 # =============================================================================
 
 ARG BUILDPLATFORM=linux/amd64
